@@ -1,0 +1,59 @@
+# language: YAML, file: ios_sender/project.yml, target: XcodeGen (iOS 16+)
+name: MobiladorSender
+options:
+  bundleIdPrefix: com.mobilador
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGNING_ALLOWED: "NO"
+    CODE_SIGNING_REQUIRED: "NO"
+
+targets:
+  MobiladorSender:
+    type: application
+    platform: iOS
+    sources:
+      - path: MobiladorSender
+      - path: Shared
+    info:
+      path: MobiladorSender/Info.plist
+      properties:
+        CFBundleDisplayName: Mobilador USB
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mobilador.sender
+        TARGETED_DEVICE_FAMILY: "1,2"
+    dependencies:
+      - target: MobiladorBroadcast
+        embed: true
+
+  MobiladorBroadcast:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: BroadcastExtension
+      - path: Shared
+    info:
+      path: BroadcastExtension/Info.plist
+      properties:
+        CFBundleDisplayName: Mobilador USB
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.broadcast-services-upload
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).SampleHandler
+          RPBroadcastProcessMode: RPBroadcastProcessModeSampleBuffer
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mobilador.sender.broadcast
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SKIP_INSTALL: YES
