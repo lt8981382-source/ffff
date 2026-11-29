@@ -1,5 +1,5 @@
 # language: YAML, file: ios_sender/.github/workflows/build-ipa.yml, target: GitHub Actions macos-14
-name: Build MobiladorSender Unsigned IPA
+name: Build Mobilador X iOS IPA & TrollHID TIPA
 
 on:
   workflow_dispatch:
@@ -34,9 +34,9 @@ jobs:
           mkdir -p out/Payload
           cp -R build/Build/Products/Release-iphoneos/MobiladorSender.app out/Payload/
           cd out
-          zip -r -9 "$GITHUB_WORKSPACE/MobiladorSender.ipa" Payload
+          zip -r -9 "$GITHUB_WORKSPACE/MobiladorX_USB_iOS14.ipa" Payload
 
-      - name: Build MobiladorTrollHID (.tipa for TrollStore iOS 14.0 - 17.0)
+      - name: Build Mobilador X TrollHID 10-Finger (.tipa for TrollStore iOS 14.0 - 17.0)
         run: |
           if [ -f "ios_sender/project.yml" ]; then
             cd ios_sender
@@ -58,16 +58,16 @@ jobs:
             --entitlements MobiladorTrollHID/MobiladorTrollHID.entitlements \
             out_troll/Payload/MobiladorTrollHID.app
           cd out_troll
-          zip -r -9 "$GITHUB_WORKSPACE/MobiladorTrollHID.tipa" Payload
+          zip -r -9 "$GITHUB_WORKSPACE/MobiladorX_TrollHID_10Finger.tipa" Payload
 
-      - name: Upload MobiladorSender.ipa artifact
+      - name: Upload MobiladorX_USB_iOS14.ipa artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MobiladorSender-iOS-IPA
-          path: MobiladorSender.ipa
+          name: MobiladorX-USB-iOS14-IPA
+          path: MobiladorX_USB_iOS14.ipa
 
-      - name: Upload MobiladorTrollHID.tipa artifact
+      - name: Upload MobiladorX_TrollHID_10Finger.tipa artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MobiladorTrollHID-TrollStore-TIPA
-          path: MobiladorTrollHID.tipa
+          name: MobiladorX-TrollHID-10Finger-TIPA
+          path: MobiladorX_TrollHID_10Finger.tipa

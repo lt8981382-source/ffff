@@ -24,7 +24,7 @@ targets:
     info:
       path: MobiladorSender/Info.plist
       properties:
-        CFBundleDisplayName: Mobilador USB
+        CFBundleDisplayName: Mobilador X USB
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
@@ -32,7 +32,7 @@ targets:
           - UIInterfaceOrientationLandscapeRight
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.mobilador.sender
+        PRODUCT_BUNDLE_IDENTIFIER: com.mobiladorx.usb
         TARGETED_DEVICE_FAMILY: "1,2"
     dependencies:
       - target: MobiladorBroadcast
@@ -47,14 +47,14 @@ targets:
     info:
       path: BroadcastExtension/Info.plist
       properties:
-        CFBundleDisplayName: Mobilador USB
+        CFBundleDisplayName: Mobilador X USB
         NSExtension:
           NSExtensionPointIdentifier: com.apple.broadcast-services-upload
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).SampleHandler
           RPBroadcastProcessMode: RPBroadcastProcessModeSampleBuffer
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.mobilador.sender.broadcast
+        PRODUCT_BUNDLE_IDENTIFIER: com.mobiladorx.usb.broadcast
         TARGETED_DEVICE_FAMILY: "1,2"
         SKIP_INSTALL: YES
 
@@ -67,7 +67,7 @@ targets:
     info:
       path: MobiladorTrollHID/Info.plist
       properties:
-        CFBundleDisplayName: Mobilador TrollHID
+        CFBundleDisplayName: Mobilador X HID
         UILaunchScreen: {}
         UIBackgroundModes:
           - audio
@@ -77,7 +77,7 @@ targets:
           - UIInterfaceOrientationLandscapeRight
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.mobilador.trollhid
+        PRODUCT_BUNDLE_IDENTIFIER: com.mobiladorx.trollhid
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_OBJC_BRIDGING_HEADER: MobiladorTrollHID/MobiladorTrollHID-Bridging-Header.h
         CODE_SIGN_ENTITLEMENTS: MobiladorTrollHID/MobiladorTrollHID.entitlements

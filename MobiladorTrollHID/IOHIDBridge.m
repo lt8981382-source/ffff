@@ -60,7 +60,7 @@ enum {
     kMobiladorFieldDigitizerMajorRadius = 0xB0014u,
     kMobiladorFieldDigitizerMinorRadius = 0xB0015u,
     kMobiladorFieldIsDisplayIntegrated  = 0xB0019u,
-    kMobiladorMaxFingers = 5
+    kMobiladorMaxFingers = 10
 };
 
 static const uint64_t kMobiladorFallbackSenderID = 0x8000000817319372ULL;
@@ -186,8 +186,8 @@ static const uint64_t kMobiladorFallbackSenderID = 0x8000000817319372ULL;
 
     const uint64_t ts = mach_absolute_time();
     BOOL anyTouching = NO;
-    BOOL present[kMobiladorMaxFingers] = {NO, NO, NO, NO, NO};
-    BOOL nextDown[kMobiladorMaxFingers] = {NO, NO, NO, NO, NO};
+    BOOL present[kMobiladorMaxFingers] = {NO};
+    BOOL nextDown[kMobiladorMaxFingers] = {NO};
     IOHIDFloat nextX[kMobiladorMaxFingers];
     IOHIDFloat nextY[kMobiladorMaxFingers];
     for (int i = 0; i < kMobiladorMaxFingers; ++i) {

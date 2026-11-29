@@ -121,7 +121,7 @@ final class HIDServer: ObservableObject {
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = Self.defaultPort.bigEndian
-        addr.sin_addr = in_addr(s_addr: INADDR_ANY.bigEndian)
+        addr.sin_addr = in_addr(s_addr: INADDR_LOOPBACK.bigEndian)
 
         let bindRes = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sptr in
@@ -130,6 +130,7 @@ final class HIDServer: ObservableObject {
         }
         guard bindRes == 0, Darwin.listen(fd, 4) == 0 else {
             Darwin.close(fd)
+            running = false
             DispatchQueue.main.async {
                 self.statusText = "Không mở được cổng \(Self.defaultPort)"
             }
@@ -159,6 +160,7 @@ final class HIDServer: ObservableObject {
             var nodelay: Int32 = 1
             setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, socklen_t(MemoryLayout<Int32>.size))
             setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nodelay, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &nodelay, socklen_t(MemoryLayout<Int32>.size))
             clientFd = cfd
 
             DispatchQueue.main.async {
@@ -195,7 +197,7 @@ final class HIDServer: ObservableObject {
         var hdr = [UInt8](repeating: 0, count: 8)
         var contacts = [MobiladorContactWire](
             repeating: MobiladorContactWire(finger_id: 0, touching: 0, hid_x: 0, hid_y: 0, reserved: 0),
-            count: 5
+            count: 10
         )
         var localPkts: UInt64 = 0
         var lastUiUpdate = DispatchTime.now().uptimeNanoseconds
@@ -212,10 +214,10 @@ final class HIDServer: ObservableObject {
             }
             let count = hdr[4]
             let flags = hdr[5]
-            let clampedCount = min(count, 5)
+            let clampedCount = min(count, 10)
             let bodyBytes = Int(count) * MemoryLayout<MobiladorContactWire>.size
 
-            if count > 5 {
+            if count > 10 {
                 // Drain oversized unexpected frame safely
                 var junk = [UInt8](repeating: 0, count: bodyBytes)
                 let okJunk = junk.withUnsafeMutableBytes { ptr in
