@@ -57,3 +57,27 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.mobilador.sender.broadcast
         TARGETED_DEVICE_FAMILY: "1,2"
         SKIP_INSTALL: YES
+
+  MobiladorTrollHID:
+    type: application
+    platform: iOS
+    deploymentTarget: "14.0"
+    sources:
+      - path: MobiladorTrollHID
+    info:
+      path: MobiladorTrollHID/Info.plist
+      properties:
+        CFBundleDisplayName: Mobilador TrollHID
+        UILaunchScreen: {}
+        UIBackgroundModes:
+          - audio
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mobilador.trollhid
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_OBJC_BRIDGING_HEADER: MobiladorTrollHID/MobiladorTrollHID-Bridging-Header.h
+        CODE_SIGN_ENTITLEMENTS: MobiladorTrollHID/MobiladorTrollHID.entitlements

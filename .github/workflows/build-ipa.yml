@@ -36,8 +36,38 @@ jobs:
           cd out
           zip -r -9 "$GITHUB_WORKSPACE/MobiladorSender.ipa" Payload
 
+      - name: Build MobiladorTrollHID (.tipa for TrollStore iOS 14.0 - 17.0)
+        run: |
+          if [ -f "ios_sender/project.yml" ]; then
+            cd ios_sender
+          fi
+          xcodebuild \
+            -project MobiladorSender.xcodeproj \
+            -scheme MobiladorTrollHID \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build_troll \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+          rm -rf out_troll
+          mkdir -p out_troll/Payload
+          cp -R build_troll/Build/Products/Release-iphoneos/MobiladorTrollHID.app out_troll/Payload/
+          codesign --force --sign - \
+            --entitlements MobiladorTrollHID/MobiladorTrollHID.entitlements \
+            out_troll/Payload/MobiladorTrollHID.app
+          cd out_troll
+          zip -r -9 "$GITHUB_WORKSPACE/MobiladorTrollHID.tipa" Payload
+
       - name: Upload MobiladorSender.ipa artifact
         uses: actions/upload-artifact@v4
         with:
           name: MobiladorSender-iOS-IPA
           path: MobiladorSender.ipa
+
+      - name: Upload MobiladorTrollHID.tipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MobiladorTrollHID-TrollStore-TIPA
+          path: MobiladorTrollHID.tipa
