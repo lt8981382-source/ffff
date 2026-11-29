@@ -19,6 +19,7 @@ private let kMobvPktHeartbeat: UInt8 = 1
 private let kMobvPktPong: UInt8 = 2
 private let kMobvCmdForceIdr: UInt8 = 0x01
 private let kMobvCmdPing: UInt8 = 0x02
+private let kMobvCmdSetConfig: UInt8 = 0x03
 
 private final class FrameContext {
     let width: UInt16
@@ -38,6 +39,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var isStopped = false
     private var isEncoding = false
     private var forceNextKeyframe = true
+    private var forceReconfigureEncoder = false
+    private var lastSubmitPtsSec: Double = -1.0
 
     private let acceptQueue = DispatchQueue(label: "mobilador.usb.accept", qos: .utility)
     private let sendQueue = DispatchQueue(label: "mobilador.usb.send", qos: .userInteractive)
@@ -52,10 +55,12 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private let maxPendingSends = 2
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
-        settings = StreamSettings.load()
         os_unfair_lock_lock(&stateLock)
+        settings = StreamSettings.load()
         isStopped = false
         forceNextKeyframe = true
+        forceReconfigureEncoder = false
+        lastSubmitPtsSec = -1.0
         pendingSendCount = 0
         os_unfair_lock_unlock(&stateLock)
 
@@ -92,11 +97,22 @@ final class SampleHandler: RPBroadcastSampleHandler {
         guard sampleBufferType == .video else { return }
 
         autoreleasepool {
+            let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            let ptsSec = CMTimeGetSeconds(pts)
+
             // Fast lock-free drop BEFORE retaining CVPixelBuffer so IOSurface pool never backs up (prevents Jetsam 50MB)
             os_unfair_lock_lock(&stateLock)
-            let drop = isStopped || clientFd < 0 || isEncoding || pendingSendCount >= maxPendingSends
+            let curSettings = settings
+            var drop = isStopped || clientFd < 0 || isEncoding || pendingSendCount >= maxPendingSends
+            if !drop && curSettings.targetFps < 60 && ptsSec.isFinite {
+                let minStep = (1.0 / Double(max(1, curSettings.targetFps))) - 0.002
+                if lastSubmitPtsSec >= 0.0 && ptsSec >= lastSubmitPtsSec && (ptsSec - lastSubmitPtsSec) < minStep {
+                    drop = true
+                }
+            }
             if !drop {
                 isEncoding = true
+                if ptsSec.isFinite { lastSubmitPtsSec = ptsSec }
             }
             os_unfair_lock_unlock(&stateLock)
             if drop { return }
@@ -120,15 +136,20 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
             let rawW = Int32(CVPixelBufferGetWidth(pixelBuffer))
             let rawH = Int32(CVPixelBufferGetHeight(pixelBuffer))
-            let (targetW, targetH) = computeTargetSize(rawW: rawW, rawH: rawH, maxLongEdge: settings.maxLongEdge)
-            let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            let (targetW, targetH) = computeTargetSize(rawW: rawW, rawH: rawH, maxLongEdge: curSettings.maxLongEdge)
 
             encQueue.async { [weak self] in
                 guard let self else { return }
                 defer { self.clearEncodingFlag() }
 
-                if self.vtSession == nil || self.encWidth != targetW || self.encHeight != targetH {
-                    self.setupEncoder(width: targetW, height: targetH)
+                os_unfair_lock_lock(&self.stateLock)
+                let needReconf = self.forceReconfigureEncoder
+                let activeSettings = self.settings
+                self.forceReconfigureEncoder = false
+                os_unfair_lock_unlock(&self.stateLock)
+
+                if self.vtSession == nil || needReconf || self.encWidth != targetW || self.encHeight != targetH {
+                    self.setupEncoder(width: targetW, height: targetH, cfg: activeSettings)
                 }
                 guard let session = self.vtSession else { return }
 
@@ -292,6 +313,28 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 if !ok { break }
                 let pong = buildHeader(payloadSize: 0, ptsUs: UInt64(littleEndian: pcTs), width: 0, height: 0, pktType: kMobvPktPong, flags: 0, orientation: 1)
                 enqueuePacket(pong)
+            } else if cmd == kMobvCmdSetConfig {
+                // Reverse-channel override: [0x03, edgeMode (0=native,1=1280,2=1920), bitrateMbps, fps]
+                var cfgBytes: [UInt8] = [0, 0, 0]
+                var got = 0
+                while got < 3 {
+                    let r = cfgBytes.withUnsafeMutableBytes { buf -> Int in
+                        guard let base = buf.baseAddress else { return -1 }
+                        return Darwin.recv(fd, base.advanced(by: got), 3 - got, 0)
+                    }
+                    if r <= 0 { got = -1; break }
+                    got += r
+                }
+                if got < 3 { break }
+                let edge: Int32 = (cfgBytes[0] == 1) ? 1280 : ((cfgBytes[0] == 2) ? 1920 : 0)
+                let mbps: Int32 = Int32(min(max(Int(cfgBytes[1]), 4), 35))
+                let fps: Int32 = (cfgBytes[2] <= 35) ? 30 : 60
+                os_unfair_lock_lock(&stateLock)
+                settings = StreamSettings(maxLongEdge: edge, bitrateMbps: mbps, targetFps: fps)
+                forceReconfigureEncoder = true
+                forceNextKeyframe = true
+                lastSubmitPtsSec = -1.0
+                os_unfair_lock_unlock(&stateLock)
             }
         }
         dropClient(fd: fd)
@@ -371,7 +414,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     // MARK: - VideoToolbox Zero-Delay Hardware H.264 Encoder
-    private func setupEncoder(width: Int32, height: Int32) {
+    private func setupEncoder(width: Int32, height: Int32, cfg: StreamSettings) {
         teardownEncoder()
         encWidth = width
         encHeight = height
@@ -392,19 +435,20 @@ final class SampleHandler: RPBroadcastSampleHandler {
         )
         guard status == noErr, let s = session else { return }
 
-        let bitrate = settings.bitrateMbps * 1_000_000
+        let bitrate = cfg.bitrateMbps * 1_000_000
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CABAC)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: settings.targetFps as CFNumber)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (settings.targetFps * 2) as CFNumber)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 2.0 as CFNumber)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: cfg.targetFps as CFNumber)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: cfg.targetFps as CFNumber)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 1.0 as CFNumber)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: bitrate as CFNumber)
 
+        // Generous burst headroom (3x) over USB 2.0 so fast 360 flicks never drop frames
         let bytesPerSec = Int(bitrate / 8)
-        let limits = [bytesPerSec * 3 / 2, 1] as CFArray
+        let limits = [bytesPerSec * 3, 1] as CFArray
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: limits)
 
         VTCompressionSessionPrepareToEncodeFrames(s)
@@ -451,11 +495,18 @@ final class SampleHandler: RPBroadcastSampleHandler {
     fileprivate func handleEncodedSample(_ sampleBuffer: CMSampleBuffer, ctx: FrameContext) {
         guard let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
 
+        var totalLen = 0
+        var rawPtr: UnsafeMutablePointer<Int8>?
+        guard CMBlockBufferGetDataPointer(
+            dataBuffer, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen, dataPointerOut: &rawPtr
+        ) == noErr, let base = rawPtr else { return }
+
         let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]]
         let isKeyframe = !(attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool ?? false)
 
-        var payload = Data()
-        payload.reserveCapacity(65536)
+        // Single-allocation buffer: reserve 24-byte header slot at 0..<24, append Annex-B NALUs directly, then patch header in-place
+        var packet = Data(count: 24)
+        packet.reserveCapacity(24 + totalLen + 128)
         let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
 
         if isKeyframe, let fmt = CMSampleBufferGetFormatDescription(sampleBuffer) {
@@ -471,17 +522,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
                     fmt, parameterSetIndex: i, parameterSetPointerOut: &ptr, parameterSetSizeOut: &size,
                     parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil
                 ) == noErr, let p = ptr {
-                    payload.append(contentsOf: startCode)
-                    payload.append(p, count: size)
+                    packet.append(contentsOf: startCode)
+                    packet.append(p, count: size)
                 }
             }
         }
-
-        var totalLen = 0
-        var rawPtr: UnsafeMutablePointer<Int8>?
-        guard CMBlockBufferGetDataPointer(
-            dataBuffer, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen, dataPointerOut: &rawPtr
-        ) == noErr, let base = rawPtr else { return }
 
         var offset = 0
         while offset + 4 <= totalLen {
@@ -490,27 +535,28 @@ final class SampleHandler: RPBroadcastSampleHandler {
             let naluLen = Int(UInt32(bigEndian: naluLenBE))
             offset += 4
             guard naluLen > 0, offset + naluLen <= totalLen else { break }
-            payload.append(contentsOf: startCode)
-            payload.append(UnsafeRawPointer(base.advanced(by: offset)).assumingMemoryBound(to: UInt8.self), count: naluLen)
+            packet.append(contentsOf: startCode)
+            packet.append(UnsafeRawPointer(base.advanced(by: offset)).assumingMemoryBound(to: UInt8.self), count: naluLen)
             offset += naluLen
         }
-        guard !payload.isEmpty else { return }
+
+        let payloadLen = packet.count - 24
+        guard payloadLen > 0 else { return }
 
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let ptsUs = UInt64(max(0.0, CMTimeGetSeconds(pts) * 1_000_000.0))
         let flags: UInt8 = isKeyframe ? 1 : 0
 
-        var packet = Data(capacity: 24 + payload.count)
-        packet.append(buildHeader(
-            payloadSize: UInt32(payload.count),
+        let hdr = buildHeader(
+            payloadSize: UInt32(payloadLen),
             ptsUs: ptsUs,
             width: ctx.width,
             height: ctx.height,
             pktType: kMobvPktVideo,
             flags: flags,
             orientation: ctx.orientation
-        ))
-        packet.append(payload)
+        )
+        packet.replaceSubrange(0..<24, with: hdr)
         enqueuePacket(packet)
     }
 }
