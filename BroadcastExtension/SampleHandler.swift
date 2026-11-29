@@ -17,6 +17,7 @@ private let kMobvMagic: UInt32 = 0x56424F4D // 'MOBV' little-endian
 private let kMobvPktVideo: UInt8 = 0
 private let kMobvPktHeartbeat: UInt8 = 1
 private let kMobvPktPong: UInt8 = 2
+private let kMobvPktAudio: UInt8 = 3
 private let kMobvCmdForceIdr: UInt8 = 0x01
 private let kMobvCmdPing: UInt8 = 0x02
 private let kMobvCmdSetConfig: UInt8 = 0x03
@@ -53,6 +54,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var settings = StreamSettings.default
     private var pendingSendCount = 0
     private let maxPendingSends = 2
+    private var pendingAudioCount = 0
+    private let maxPendingAudio = 4
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         os_unfair_lock_lock(&stateLock)
@@ -62,6 +65,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         forceReconfigureEncoder = false
         lastSubmitPtsSec = -1.0
         pendingSendCount = 0
+        pendingAudioCount = 0
         os_unfair_lock_unlock(&stateLock)
 
         startBsdServer(port: StreamSettings.defaultPort)
@@ -94,6 +98,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
+        if sampleBufferType == .audioApp {
+            handleAudioAppSample(sampleBuffer)
+            return
+        }
         guard sampleBufferType == .video else { return }
 
         autoreleasepool {
@@ -411,6 +419,104 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 self.dropClient(fd: fd)
             }
         }
+    }
+
+    private func enqueueAudioPacket(_ packet: Data) {
+        os_unfair_lock_lock(&stateLock)
+        if clientFd < 0 || pendingAudioCount >= maxPendingAudio {
+            os_unfair_lock_unlock(&stateLock)
+            return
+        }
+        pendingAudioCount += 1
+        os_unfair_lock_unlock(&stateLock)
+
+        sendQueue.async { [weak self] in
+            guard let self else { return }
+            os_unfair_lock_lock(&self.stateLock)
+            let fd = self.clientFd
+            os_unfair_lock_unlock(&self.stateLock)
+
+            var ok = false
+            if fd >= 0 {
+                ok = self.sendAll(fd: fd, data: packet)
+            }
+
+            os_unfair_lock_lock(&self.stateLock)
+            self.pendingAudioCount = max(0, self.pendingAudioCount - 1)
+            os_unfair_lock_unlock(&self.stateLock)
+
+            if !ok && fd >= 0 {
+                self.dropClient(fd: fd)
+            }
+        }
+    }
+
+    private func handleAudioAppSample(_ sampleBuffer: CMSampleBuffer) {
+        os_unfair_lock_lock(&stateLock)
+        let active = !isStopped && clientFd >= 0 && pendingAudioCount < maxPendingAudio
+        os_unfair_lock_unlock(&stateLock)
+        guard active else { return }
+
+        guard let fmtDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(fmtDesc) else { return }
+        let asbd = asbdPtr.pointee
+        guard asbd.mFormatID == kAudioFormatLinearPCM else { return }
+
+        guard let blockBuf = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
+        var totalLen = 0
+        var rawPtr: UnsafeMutablePointer<Int8>?
+        guard CMBlockBufferGetDataPointer(
+            blockBuf, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen, dataPointerOut: &rawPtr
+        ) == noErr, let base = rawPtr, totalLen > 0, totalLen <= 131072 else { return }
+
+        let sr = UInt16(clamping: Int(asbd.mSampleRate.rounded()))
+        let ch = UInt16(clamping: max(1, min(2, Int(asbd.mChannelsPerFrame))))
+        let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        let isBE = (asbd.mFormatFlags & kAudioFormatFlagIsBigEndian) != 0
+        let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let ptsUs = UInt64(max(0.0, CMTimeGetSeconds(pts) * 1_000_000.0))
+
+        var pcmPayload = Data()
+        var outFlags: UInt8 = 0
+        if !isFloat && asbd.mBitsPerChannel == 16 && !isNonInterleaved {
+            pcmPayload.append(UnsafeRawPointer(base).assumingMemoryBound(to: UInt8.self), count: totalLen)
+            outFlags = isBE ? 1 : 0
+        } else if isFloat && asbd.mBitsPerChannel == 32 {
+            let totalSamples = totalLen / 4
+            let fPtr = UnsafeRawPointer(base).assumingMemoryBound(to: Float32.self)
+            pcmPayload.reserveCapacity(totalSamples * 2)
+            if isNonInterleaved && ch == 2 {
+                let frames = totalSamples / 2
+                for i in 0..<frames {
+                    let l = Int16(clamping: Int((max(-1.0, min(1.0, fPtr[i])) * 32767.0).rounded())).littleEndian
+                    let r = Int16(clamping: Int((max(-1.0, min(1.0, fPtr[frames + i])) * 32767.0).rounded())).littleEndian
+                    withUnsafeBytes(of: l) { pcmPayload.append(contentsOf: $0) }
+                    withUnsafeBytes(of: r) { pcmPayload.append(contentsOf: $0) }
+                }
+            } else {
+                for i in 0..<totalSamples {
+                    let s = Int16(clamping: Int((max(-1.0, min(1.0, fPtr[i])) * 32767.0).rounded())).littleEndian
+                    withUnsafeBytes(of: s) { pcmPayload.append(contentsOf: $0) }
+                }
+            }
+        } else {
+            return
+        }
+
+        guard !pcmPayload.isEmpty else { return }
+        var packet = buildHeader(
+            payloadSize: UInt32(pcmPayload.count),
+            ptsUs: ptsUs,
+            width: sr,
+            height: ch,
+            pktType: kMobvPktAudio,
+            flags: outFlags,
+            orientation: 0
+        )
+        packet.append(pcmPayload)
+        enqueueAudioPacket(packet)
     }
 
     // MARK: - VideoToolbox Zero-Delay Hardware H.264 Encoder
