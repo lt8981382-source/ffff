@@ -18,6 +18,7 @@ typedef struct __attribute__((packed)) {
 
 + (instancetype)shared;
 @property (nonatomic, readonly) BOOL ready;
+@property (nonatomic, readonly) uint64_t senderID;
 
 // Dispatches an atomic multi-touch frame (0..5 contacts) directly to backboardd via IOHIDEvent.
 - (void)dispatchContacts:(const MobiladorContactWire * _Nullable)contacts

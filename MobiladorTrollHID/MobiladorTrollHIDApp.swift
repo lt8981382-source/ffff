@@ -63,6 +63,16 @@ struct TrollHIDContentView: View {
                     }
 
                     HStack {
+                        Text("Touch SenderID:")
+                            .font(.system(size: 13))
+                            .foregroundColor(Color(white: 0.65))
+                        Spacer()
+                        Text(String(format: "0x%llX", IOHIDBridge.shared().senderID))
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            .foregroundColor(Color(red: 0.16, green: 0.90, blue: 1.0))
+                    }
+
+                    HStack {
                         Text("Gói cảm ứng đã nhận:")
                             .font(.system(size: 13))
                             .foregroundColor(Color(white: 0.65))

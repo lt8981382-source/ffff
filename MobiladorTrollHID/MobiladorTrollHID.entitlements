@@ -8,6 +8,14 @@
     <true/>
     <key>com.apple.private.hid.client.event-dispatch.internal</key>
     <true/>
+    <key>com.apple.private.hid.client.service-protected</key>
+    <true/>
+    <key>com.apple.private.hid.manager.client</key>
+    <true/>
+    <key>com.apple.backboardd.hid.dispatch</key>
+    <true/>
+    <key>com.apple.iohid.system</key>
+    <true/>
     <key>com.apple.private.security.no-sandbox</key>
     <true/>
 </dict>

@@ -7,10 +7,14 @@
 
 typedef CFTypeRef IOHIDEventRef;
 typedef CFTypeRef IOHIDEventSystemClientRef;
+typedef CFTypeRef IOHIDServiceClientRef;
 typedef double IOHIDFloat;
 
 typedef IOHIDEventSystemClientRef (*fn_IOHIDEventSystemClientCreate)(CFAllocatorRef allocator);
 typedef void (*fn_IOHIDEventSystemClientDispatchEvent)(IOHIDEventSystemClientRef client, IOHIDEventRef event);
+typedef CFArrayRef (*fn_IOHIDEventSystemClientCopyServices)(IOHIDEventSystemClientRef client);
+typedef Boolean (*fn_IOHIDServiceClientConformsTo)(IOHIDServiceClientRef service, uint32_t usagePage, uint32_t usage);
+typedef CFTypeRef (*fn_IOHIDServiceClientGetRegistryID)(IOHIDServiceClientRef service);
 typedef IOHIDEventRef (*fn_IOHIDEventCreateDigitizerEvent)(
     CFAllocatorRef allocator,
     uint64_t timeStamp,
@@ -43,28 +47,34 @@ typedef IOHIDEventRef (*fn_IOHIDEventCreateDigitizerFingerEvent)(
     uint32_t options);
 typedef void (*fn_IOHIDEventAppendEvent)(IOHIDEventRef parent, IOHIDEventRef child, uint32_t options);
 typedef void (*fn_IOHIDEventSetIntegerValue)(IOHIDEventRef event, uint32_t field, CFIndex value);
+typedef void (*fn_IOHIDEventSetFloatValue)(IOHIDEventRef event, uint32_t field, IOHIDFloat value);
 typedef void (*fn_IOHIDEventSetSenderID)(IOHIDEventRef event, uint64_t senderID);
 
 enum {
-    kMobiladorDigitizerTransducerHand = 3,
-    kMobiladorDigitizerEventRange     = (1u << 0),
-    kMobiladorDigitizerEventTouch     = (1u << 1),
-    kMobiladorDigitizerEventPosition  = (1u << 2),
-    kMobiladorDigitizerEventIdentity  = (1u << 5),
-    kMobiladorFieldIsDisplayIntegrated = 0xB0019u,
+    kMobiladorDigitizerTransducerHand   = 3,
+    kMobiladorDigitizerEventRange       = (1u << 0),
+    kMobiladorDigitizerEventTouch       = (1u << 1),
+    kMobiladorDigitizerEventPosition    = (1u << 2),
+    kMobiladorDigitizerEventIdentity    = (1u << 5),
+    kMobiladorFieldDigitizerCollection  = 0xB000Bu,
+    kMobiladorFieldDigitizerMajorRadius = 0xB0014u,
+    kMobiladorFieldDigitizerMinorRadius = 0xB0015u,
+    kMobiladorFieldIsDisplayIntegrated  = 0xB0019u,
     kMobiladorMaxFingers = 5
 };
 
-static const uint64_t kMobiladorSenderID = 0x8000000817319372ULL;
+static const uint64_t kMobiladorFallbackSenderID = 0x8000000817319372ULL;
 
 @implementation IOHIDBridge {
     void *_iokitHandle;
     IOHIDEventSystemClientRef _client;
+    uint64_t _senderID;
     fn_IOHIDEventSystemClientDispatchEvent _dispatchEvent;
     fn_IOHIDEventCreateDigitizerEvent _createDigitizer;
     fn_IOHIDEventCreateDigitizerFingerEvent _createFinger;
     fn_IOHIDEventAppendEvent _appendEvent;
     fn_IOHIDEventSetIntegerValue _setIntVal;
+    fn_IOHIDEventSetFloatValue _setFloatVal;
     fn_IOHIDEventSetSenderID _setSenderID;
 
     BOOL _fingerDown[kMobiladorMaxFingers];
@@ -81,9 +91,46 @@ static const uint64_t kMobiladorSenderID = 0x8000000817319372ULL;
     return instance;
 }
 
+- (uint64_t)discoverTouchscreenSenderID {
+    if (!_client || !_iokitHandle) return kMobiladorFallbackSenderID;
+
+    fn_IOHIDEventSystemClientCopyServices copyServices =
+        (fn_IOHIDEventSystemClientCopyServices)dlsym(_iokitHandle, "IOHIDEventSystemClientCopyServices");
+    fn_IOHIDServiceClientConformsTo conformsTo =
+        (fn_IOHIDServiceClientConformsTo)dlsym(_iokitHandle, "IOHIDServiceClientConformsTo");
+    fn_IOHIDServiceClientGetRegistryID getRegID =
+        (fn_IOHIDServiceClientGetRegistryID)dlsym(_iokitHandle, "IOHIDServiceClientGetRegistryID");
+
+    if (!copyServices || !getRegID) return kMobiladorFallbackSenderID;
+
+    CFArrayRef services = copyServices(_client);
+    if (!services) return kMobiladorFallbackSenderID;
+
+    uint64_t foundID = 0;
+    CFIndex count = CFArrayGetCount(services);
+    for (CFIndex i = 0; i < count; ++i) {
+        IOHIDServiceClientRef svc = (IOHIDServiceClientRef)CFArrayGetValueAtIndex(services, i);
+        if (!svc) continue;
+        // Usage Page 0x0D (Digitizer), Usage 0x04 (Touch Screen) or 0x05 (Touch Pad / Multi-touch)
+        BOOL isTouch = conformsTo && (conformsTo(svc, 0x0D, 0x04) || conformsTo(svc, 0x0D, 0x05));
+        if (!isTouch) continue;
+        CFTypeRef regObj = getRegID(svc);
+        if (regObj && CFGetTypeID(regObj) == CFNumberGetTypeID()) {
+            uint64_t val = 0;
+            if (CFNumberGetValue((CFNumberRef)regObj, kCFNumberSInt64Type, &val) && val != 0) {
+                foundID = val;
+                break;
+            }
+        }
+    }
+    CFRelease(services);
+    return (foundID != 0) ? foundID : kMobiladorFallbackSenderID;
+}
+
 - (instancetype)init {
     self = [super init];
     if (self) {
+        _senderID = kMobiladorFallbackSenderID;
         _iokitHandle = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
         if (_iokitHandle) {
             fn_IOHIDEventSystemClientCreate createClient =
@@ -98,11 +145,16 @@ static const uint64_t kMobiladorSenderID = 0x8000000817319372ULL;
                 (fn_IOHIDEventAppendEvent)dlsym(_iokitHandle, "IOHIDEventAppendEvent");
             _setIntVal =
                 (fn_IOHIDEventSetIntegerValue)dlsym(_iokitHandle, "IOHIDEventSetIntegerValue");
+            _setFloatVal =
+                (fn_IOHIDEventSetFloatValue)dlsym(_iokitHandle, "IOHIDEventSetFloatValue");
             _setSenderID =
                 (fn_IOHIDEventSetSenderID)dlsym(_iokitHandle, "IOHIDEventSetSenderID");
 
             if (createClient && _dispatchEvent && _createDigitizer && _createFinger && _appendEvent) {
                 _client = createClient(kCFAllocatorDefault);
+                if (_client) {
+                    _senderID = [self discoverTouchscreenSenderID];
+                }
             }
         }
         for (int i = 0; i < kMobiladorMaxFingers; ++i) {
@@ -116,6 +168,10 @@ static const uint64_t kMobiladorSenderID = 0x8000000817319372ULL;
 
 - (BOOL)ready {
     return (_client != NULL);
+}
+
+- (uint64_t)senderID {
+    return _senderID;
 }
 
 - (void)dispatchContacts:(const MobiladorContactWire *)contacts
@@ -150,7 +206,7 @@ static const uint64_t kMobiladorSenderID = 0x8000000817319372ULL;
         if (nextDown[fid]) anyTouching = YES;
     }
 
-    uint32_t parentMask = kMobiladorDigitizerEventRange | kMobiladorDigitizerEventTouch | kMobiladorDigitizerEventPosition;
+    uint32_t parentMask = kMobiladorDigitizerEventRange | kMobiladorDigitizerEventTouch;
     IOHIDEventRef parent = _createDigitizer(
         kCFAllocatorDefault,
         ts,
@@ -168,6 +224,7 @@ static const uint64_t kMobiladorSenderID = 0x8000000817319372ULL;
 
     if (_setIntVal) {
         _setIntVal(parent, kMobiladorFieldIsDisplayIntegrated, 1);
+        _setIntVal(parent, kMobiladorFieldDigitizerCollection, 1);
     }
 
     BOOL appendedAny = NO;
@@ -181,11 +238,11 @@ static const uint64_t kMobiladorSenderID = 0x8000000817319372ULL;
 
         uint32_t fmask = 0;
         if (!wasDown && isDown) {
-            fmask = kMobiladorDigitizerEventRange | kMobiladorDigitizerEventTouch | kMobiladorDigitizerEventPosition;
+            fmask = kMobiladorDigitizerEventIdentity | kMobiladorDigitizerEventRange |
+                    kMobiladorDigitizerEventTouch | kMobiladorDigitizerEventPosition;
         } else if (wasDown && isDown) {
             fmask = kMobiladorDigitizerEventPosition;
         } else {
-            // wasDown && !isDown -> clean TouchEnded
             fmask = kMobiladorDigitizerEventRange | kMobiladorDigitizerEventTouch;
         }
 
@@ -206,6 +263,13 @@ static const uint64_t kMobiladorSenderID = 0x8000000817319372ULL;
             isDown ? true : false,
             0);
         if (child) {
+            if (_setIntVal) {
+                _setIntVal(child, kMobiladorFieldIsDisplayIntegrated, 1);
+            }
+            if (_setFloatVal && isDown) {
+                _setFloatVal(child, kMobiladorFieldDigitizerMajorRadius, 0.04);
+                _setFloatVal(child, kMobiladorFieldDigitizerMinorRadius, 0.04);
+            }
             _appendEvent(parent, child, 0);
             CFRelease(child);
             appendedAny = YES;
@@ -218,7 +282,7 @@ static const uint64_t kMobiladorSenderID = 0x8000000817319372ULL;
 
     if (appendedAny) {
         if (_setSenderID) {
-            _setSenderID(parent, kMobiladorSenderID);
+            _setSenderID(parent, _senderID);
         }
         _dispatchEvent(_client, parent);
     }
@@ -254,6 +318,7 @@ static const uint64_t kMobiladorSenderID = 0x8000000817319372ULL;
 
     if (_setIntVal) {
         _setIntVal(parent, kMobiladorFieldIsDisplayIntegrated, 1);
+        _setIntVal(parent, kMobiladorFieldDigitizerCollection, 1);
     }
     for (int fid = 0; fid < kMobiladorMaxFingers; ++fid) {
         if (!_fingerDown[fid]) continue;
@@ -272,13 +337,16 @@ static const uint64_t kMobiladorSenderID = 0x8000000817319372ULL;
             false,
             0);
         if (child) {
+            if (_setIntVal) {
+                _setIntVal(child, kMobiladorFieldIsDisplayIntegrated, 1);
+            }
             _appendEvent(parent, child, 0);
             CFRelease(child);
         }
         _fingerDown[fid] = NO;
     }
     if (_setSenderID) {
-        _setSenderID(parent, kMobiladorSenderID);
+        _setSenderID(parent, _senderID);
     }
     _dispatchEvent(_client, parent);
     CFRelease(parent);
