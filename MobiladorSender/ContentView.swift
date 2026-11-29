@@ -65,7 +65,7 @@ struct ContentView: View {
                             Text("1080p (1920)").tag(Int32(1920))
                             Text("Gốc").tag(Int32(0))
                         }
-                        .pickerStyle(.segmented)
+                        .pickerStyle(SegmentedPickerStyle())
                         .frame(width: 210)
                     }
 
@@ -79,7 +79,7 @@ struct ContentView: View {
                             Text("16").tag(Int32(16))
                             Text("24").tag(Int32(24))
                         }
-                        .pickerStyle(.segmented)
+                        .pickerStyle(SegmentedPickerStyle())
                         .frame(width: 210)
                     }
 
@@ -91,7 +91,7 @@ struct ContentView: View {
                             Text("30 FPS").tag(Int32(30))
                             Text("60 FPS").tag(Int32(60))
                         }
-                        .pickerStyle(.segmented)
+                        .pickerStyle(SegmentedPickerStyle())
                         .frame(width: 150)
                     }
                 }

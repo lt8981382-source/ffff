@@ -1,9 +1,9 @@
-# language: YAML, file: ios_sender/project.yml, target: XcodeGen (iOS 16+)
+# language: YAML, file: ios_sender/project.yml, target: XcodeGen (iOS 14+)
 name: MobiladorSender
 options:
   bundleIdPrefix: com.mobilador
   deploymentTarget:
-    iOS: "16.0"
+    iOS: "14.0"
   createIntermediateGroups: true
 
 settings:
