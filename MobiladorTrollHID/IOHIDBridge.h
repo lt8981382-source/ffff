@@ -1,4 +1,4 @@
-// language: Objective-C, file: MobiladorTrollHID/IOHIDBridge.h, target: iOS 14.0+ (TrollStore)
+// language: Objective-C, file: MobiladorTrollHID/IOHIDBridge.h, target: iOS 14.0-17.0 (TrollStore)
 #pragma once
 
 #import <Foundation/Foundation.h>
@@ -14,13 +14,26 @@ typedef struct __attribute__((packed)) {
     uint16_t reserved;
 } MobiladorContactWire;
 
+typedef NS_ENUM(NSInteger, MobiladorHIDBackendMode) {
+    MobiladorHIDBackendAuto = 0,          // Prefer Kernel IOHIDUserDevice, fallback to IOHIDEventSystemClient
+    MobiladorHIDBackendUserDevice = 1,    // Force Kernel IOHIDUserDevice virtual multitouch digitizer
+    MobiladorHIDBackendEventSystem = 2    // Force IOHIDEventSystemClientDispatchEvent
+};
+
 @interface IOHIDBridge : NSObject
 
 + (instancetype)shared;
-@property (nonatomic, readonly) BOOL ready;
-@property (nonatomic, readonly) uint64_t senderID;
 
-// Dispatches an atomic multi-touch frame (0..5 contacts) directly to backboardd via IOHIDEvent.
+@property (nonatomic, readonly) BOOL ready;
+@property (nonatomic, readonly) BOOL userDeviceReady;
+@property (nonatomic, readonly) BOOL eventSystemReady;
+@property (nonatomic, readonly) BOOL senderIDVerified;
+@property (nonatomic, readonly) uint64_t senderID;
+@property (nonatomic, assign) MobiladorHIDBackendMode preferredBackend;
+@property (nonatomic, readonly, copy) NSString *activeBackendName;
+@property (nonatomic, readonly, copy) NSString *diagnosticText;
+
+// Dispatches an atomic multi-touch frame (0..10 contacts) via Kernel Virtual HID or IOHIDEventSystem.
 - (void)dispatchContacts:(const MobiladorContactWire * _Nullable)contacts
                    count:(uint8_t)count
               panicClear:(BOOL)panicClear;

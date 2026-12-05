@@ -1,5 +1,6 @@
-# language: YAML, file: ios_sender/project.yml, target: XcodeGen (iOS 14+)
-name: MobiladorSender
+# language: YAML, file: ios_sender/project.yml, target: XcodeGen (iOS 14.0+)
+# Unified All-in-One iOS App: USB ReplayKit Video (Port 7788) + 10-Finger TrollStore HID (Port 27184)
+name: MobiladorX
 options:
   bundleIdPrefix: com.mobilador
   deploymentTarget:
@@ -9,65 +10,26 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "2.0.0"
+    CURRENT_PROJECT_VERSION: "2"
     CODE_SIGNING_ALLOWED: "NO"
     CODE_SIGNING_REQUIRED: "NO"
 
 targets:
-  MobiladorSender:
-    type: application
-    platform: iOS
-    sources:
-      - path: MobiladorSender
-      - path: Shared
-    info:
-      path: MobiladorSender/Info.plist
-      properties:
-        CFBundleDisplayName: Mobilador X USB
-        UILaunchScreen: {}
-        UISupportedInterfaceOrientations:
-          - UIInterfaceOrientationPortrait
-          - UIInterfaceOrientationLandscapeLeft
-          - UIInterfaceOrientationLandscapeRight
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.mobiladorx.usb
-        TARGETED_DEVICE_FAMILY: "1,2"
-    dependencies:
-      - target: MobiladorBroadcast
-        embed: true
-
-  MobiladorBroadcast:
-    type: app-extension
-    platform: iOS
-    sources:
-      - path: BroadcastExtension
-      - path: Shared
-    info:
-      path: BroadcastExtension/Info.plist
-      properties:
-        CFBundleDisplayName: Mobilador X USB
-        NSExtension:
-          NSExtensionPointIdentifier: com.apple.broadcast-services-upload
-          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).SampleHandler
-          RPBroadcastProcessMode: RPBroadcastProcessModeSampleBuffer
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.mobiladorx.usb.broadcast
-        TARGETED_DEVICE_FAMILY: "1,2"
-        SKIP_INSTALL: YES
-
-  MobiladorTrollHID:
+  MobiladorX:
     type: application
     platform: iOS
     deploymentTarget: "14.0"
     sources:
+      - path: MobiladorSender
+      - path: Shared
       - path: MobiladorTrollHID
+        excludes:
+          - "MobiladorTrollHIDApp.swift"
     info:
-      path: MobiladorTrollHID/Info.plist
+      path: MobiladorSender/Info.plist
       properties:
-        CFBundleDisplayName: Mobilador X HID
+        CFBundleDisplayName: Mobilador X
         UILaunchScreen: {}
         UIBackgroundModes:
           - audio
@@ -77,7 +39,32 @@ targets:
           - UIInterfaceOrientationLandscapeRight
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.mobiladorx.trollhid
+        PRODUCT_BUNDLE_IDENTIFIER: com.mobiladorx.usb
+        PRODUCT_NAME: MobiladorX
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_OBJC_BRIDGING_HEADER: MobiladorTrollHID/MobiladorTrollHID-Bridging-Header.h
         CODE_SIGN_ENTITLEMENTS: MobiladorTrollHID/MobiladorTrollHID.entitlements
+    dependencies:
+      - target: MobiladorBroadcast
+        embed: true
+
+  MobiladorBroadcast:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "14.0"
+    sources:
+      - path: BroadcastExtension
+      - path: Shared
+    info:
+      path: BroadcastExtension/Info.plist
+      properties:
+        CFBundleDisplayName: Mobilador X
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.broadcast-services-upload
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).SampleHandler
+          RPBroadcastProcessMode: RPBroadcastProcessModeSampleBuffer
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mobiladorx.usb.broadcast
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SKIP_INSTALL: YES

@@ -4,9 +4,25 @@
 <dict>
     <key>platform-application</key>
     <true/>
+    <key>com.apple.private.security.no-sandbox</key>
+    <true/>
+    <key>com.apple.private.security.storage.AppDataContainers</key>
+    <true/>
+    <key>com.apple.developer.hid.virtual.device</key>
+    <true/>
+    <key>com.apple.hid.system.user-access-service</key>
+    <true/>
+    <key>com.apple.hid.system.user-access-dispatch</key>
+    <true/>
+    <key>com.apple.hid.manager.user-access-device</key>
+    <true/>
+    <key>com.apple.private.hid.client.admin</key>
+    <true/>
     <key>com.apple.private.hid.client.event-dispatch</key>
     <true/>
     <key>com.apple.private.hid.client.event-dispatch.internal</key>
+    <true/>
+    <key>com.apple.private.hid.client.event-filter</key>
     <true/>
     <key>com.apple.private.hid.client.service-protected</key>
     <true/>
@@ -14,9 +30,9 @@
     <true/>
     <key>com.apple.backboardd.hid.dispatch</key>
     <true/>
-    <key>com.apple.iohid.system</key>
+    <key>com.apple.backboard.client</key>
     <true/>
-    <key>com.apple.private.security.no-sandbox</key>
+    <key>com.apple.iohid.system</key>
     <true/>
 </dict>
 </plist>

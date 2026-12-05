@@ -1,5 +1,5 @@
-# language: YAML, file: ios_sender/.github/workflows/build-ipa.yml, target: GitHub Actions macos-14
-name: Build Mobilador X iOS IPA & TrollHID TIPA
+# language: YAML, file: ios_sender/.github/workflows/build-ipa.yml, target: GitHub Actions macos-latest
+name: Build Mobilador X All-in-One IPA
 
 on:
   workflow_dispatch:
@@ -15,15 +15,15 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Generate Xcode project, build unsigned .app, and package .ipa
+      - name: Generate Xcode project and build Unified MobiladorX_AllInOne.ipa
         run: |
           if [ -f "ios_sender/project.yml" ]; then
             cd ios_sender
           fi
           xcodegen generate
           xcodebuild \
-            -project MobiladorSender.xcodeproj \
-            -scheme MobiladorSender \
+            -project MobiladorX.xcodeproj \
+            -scheme MobiladorX \
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build \
@@ -31,43 +31,24 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             build
+          rm -rf out
           mkdir -p out/Payload
-          cp -R build/Build/Products/Release-iphoneos/MobiladorSender.app out/Payload/
-          cd out
-          zip -r -9 "$GITHUB_WORKSPACE/MobiladorX_USB_iOS14.ipa" Payload
-
-      - name: Build Mobilador X TrollHID 10-Finger (.tipa for TrollStore iOS 14.0 - 17.0)
-        run: |
-          if [ -f "ios_sender/project.yml" ]; then
-            cd ios_sender
+          cp -R build/Build/Products/Release-iphoneos/MobiladorX.app out/Payload/
+          # Sign embedded ReplayKit Broadcast Extension cleanly (standard sandboxed extension)
+          if [ -d "out/Payload/MobiladorX.app/PlugIns/MobiladorBroadcast.appex" ]; then
+            codesign --force --sign - \
+              out/Payload/MobiladorX.app/PlugIns/MobiladorBroadcast.appex
           fi
-          xcodebuild \
-            -project MobiladorSender.xcodeproj \
-            -scheme MobiladorTrollHID \
-            -configuration Release \
-            -sdk iphoneos \
-            -derivedDataPath build_troll \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            build
-          rm -rf out_troll
-          mkdir -p out_troll/Payload
-          cp -R build_troll/Build/Products/Release-iphoneos/MobiladorTrollHID.app out_troll/Payload/
+          # Sign main MobiladorX app with TrollStore 10-Finger HID entitlements
+          # (TrollStore keeps all private HID entitlements; Sideloadly/AltStore auto re-signs for iOS 17.4-27 video)
           codesign --force --sign - \
             --entitlements MobiladorTrollHID/MobiladorTrollHID.entitlements \
-            out_troll/Payload/MobiladorTrollHID.app
-          cd out_troll
-          zip -r -9 "$GITHUB_WORKSPACE/MobiladorX_TrollHID_10Finger.tipa" Payload
+            out/Payload/MobiladorX.app
+          cd out
+          zip -r -9 "$GITHUB_WORKSPACE/MobiladorX_AllInOne.ipa" Payload
 
-      - name: Upload MobiladorX_USB_iOS14.ipa artifact
+      - name: Upload MobiladorX_AllInOne.ipa artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MobiladorX-USB-iOS14-IPA
-          path: MobiladorX_USB_iOS14.ipa
-
-      - name: Upload MobiladorX_TrollHID_10Finger.tipa artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: MobiladorX-TrollHID-10Finger-TIPA
-          path: MobiladorX_TrollHID_10Finger.tipa
+          name: MobiladorX-AllInOne-IPA
+          path: MobiladorX_AllInOne.ipa

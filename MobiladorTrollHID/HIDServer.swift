@@ -1,7 +1,8 @@
-// language: Swift, file: MobiladorTrollHID/HIDServer.swift, target: iOS 14.0+ (TrollStore)
+// language: Swift, file: MobiladorTrollHID/HIDServer.swift, target: iOS 14.0-17.0 (TrollStore)
 import AVFoundation
 import Darwin
 import Foundation
+import UIKit
 
 final class HIDServer: ObservableObject {
     static let defaultPort: UInt16 = 27184
@@ -9,6 +10,15 @@ final class HIDServer: ObservableObject {
     @Published var isListening = false
     @Published var isConnected = false
     @Published var packetsReceived: UInt64 = 0
+    @Published var backendMode: Int = 0 {
+        didSet {
+            IOHIDBridge.shared().liftAllFingers()
+            IOHIDBridge.shared().preferredBackend = MobiladorHIDBackendMode(rawValue: backendMode) ?? .auto
+            activeBackendName = IOHIDBridge.shared().activeBackendName
+        }
+    }
+    @Published var activeBackendName: String = IOHIDBridge.shared().activeBackendName
+    @Published var diagnosticText: String = IOHIDBridge.shared().diagnosticText
     @Published var keepAliveEnabled = true {
         didSet {
             if keepAliveEnabled {
@@ -20,52 +30,104 @@ final class HIDServer: ObservableObject {
     }
     @Published var statusText = "Đang khởi động máy chủ USB HID..."
 
-    private let queue = DispatchQueue(label: "com.mobilador.trollhid.net", qos: .userInteractive)
+    private let acceptQueue = DispatchQueue(label: "com.mobilador.trollhid.accept", qos: .userInitiated)
+    private let clientQueue = DispatchQueue(label: "com.mobilador.trollhid.client", qos: .userInteractive)
+    private let stateLock = NSLock()
     private var listenFd: Int32 = -1
     private var clientFd: Int32 = -1
+    private var clientGeneration: UInt64 = 0
     private var running = false
 
     private var audioEngine: AVAudioEngine?
     private var silentNode: AVAudioSourceNode?
+    private var audioObserversInstalled = false
 
     func start() {
         guard !running else { return }
         running = true
+        DispatchQueue.main.async {
+            UIApplication.shared.isIdleTimerDisabled = true
+            self.activeBackendName = IOHIDBridge.shared().activeBackendName
+            self.diagnosticText = IOHIDBridge.shared().diagnosticText
+        }
+        installAudioObservers()
         if keepAliveEnabled {
             startBackgroundKeepAlive()
         }
-        queue.async { [weak self] in
+        acceptQueue.async { [weak self] in
             self?.runAcceptLoop()
         }
     }
 
     func stop() {
         running = false
-        if clientFd >= 0 {
-            Darwin.shutdown(clientFd, SHUT_RDWR)
-            Darwin.close(clientFd)
-            clientFd = -1
+        stateLock.lock()
+        let oldClient = clientFd
+        clientFd = -1
+        let oldListen = listenFd
+        listenFd = -1
+        stateLock.unlock()
+
+        if oldClient >= 0 {
+            Darwin.shutdown(oldClient, SHUT_RDWR)
+            Darwin.close(oldClient)
         }
-        if listenFd >= 0 {
-            Darwin.close(listenFd)
-            listenFd = -1
+        if oldListen >= 0 {
+            Darwin.close(oldListen)
         }
         IOHIDBridge.shared().liftAllFingers()
         stopBackgroundKeepAlive()
         DispatchQueue.main.async {
+            UIApplication.shared.isIdleTimerDisabled = false
             self.isListening = false
             self.isConnected = false
             self.statusText = "Đã dừng máy chủ HID"
         }
     }
 
-    func sendTestTap() {
-        queue.async {
-            var c = MobiladorContactWire(finger_id: 0, touching: 1, hid_x: 32767, hid_y: 32767, reserved: 0)
+    func sendTestTap(normX: Double = 0.5, normY: Double = 0.5) {
+        clientQueue.async {
+            let hx = UInt16(max(0.0, min(65535.0, normX * 65535.0)))
+            let hy = UInt16(max(0.0, min(65535.0, normY * 65535.0)))
+            var c = MobiladorContactWire(finger_id: 0, touching: 1, hid_x: hx, hid_y: hy, reserved: 0)
             IOHIDBridge.shared().dispatchContacts(&c, count: 1, panicClear: false)
-            usleep(40_000)
+            usleep(45_000)
             c.touching = 0
             IOHIDBridge.shared().dispatchContacts(&c, count: 1, panicClear: false)
+        }
+    }
+
+    private func installAudioObservers() {
+        guard !audioObserversInstalled else { return }
+        audioObserversInstalled = true
+        let nc = NotificationCenter.default
+        nc.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let self = self, self.keepAliveEnabled, self.running else { return }
+            if let typeVal = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+               let type = AVAudioSession.InterruptionType(rawValue: typeVal),
+               type == .ended {
+                self.restartBackgroundKeepAlive()
+            }
+        }
+        nc.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self, self.keepAliveEnabled, self.running else { return }
+            self.restartBackgroundKeepAlive()
+        }
+    }
+
+    private func restartBackgroundKeepAlive() {
+        stopBackgroundKeepAlive()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self = self, self.keepAliveEnabled, self.running else { return }
+            self.startBackgroundKeepAlive()
         }
     }
 
@@ -95,7 +157,7 @@ final class HIDServer: ObservableObject {
             audioEngine = engine
             silentNode = node
         } catch {
-            // Non-fatal; app still runs in foreground or with TrollStore backgrounding
+            // Non-fatal; TrollStore platform app can still run in foreground
         }
     }
 
@@ -128,7 +190,7 @@ final class HIDServer: ObservableObject {
                 Darwin.bind(fd, sptr, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        guard bindRes == 0, Darwin.listen(fd, 4) == 0 else {
+        guard bindRes == 0, Darwin.listen(fd, 8) == 0 else {
             Darwin.close(fd)
             running = false
             DispatchQueue.main.async {
@@ -137,7 +199,10 @@ final class HIDServer: ObservableObject {
             return
         }
 
+        stateLock.lock()
         listenFd = fd
+        stateLock.unlock()
+
         DispatchQueue.main.async {
             self.isListening = true
             self.statusText = "Sẵn sàng trên cổng USB \(Self.defaultPort) — Hãy cắm cáp vào PC"
@@ -161,22 +226,47 @@ final class HIDServer: ObservableObject {
             setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, socklen_t(MemoryLayout<Int32>.size))
             setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nodelay, socklen_t(MemoryLayout<Int32>.size))
             setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &nodelay, socklen_t(MemoryLayout<Int32>.size))
+
+            // Immediately preempt any stale half-open previous PC connection so reconnects never stall!
+            stateLock.lock()
+            let prevFd = clientFd
             clientFd = cfd
+            clientGeneration &+= 1
+            let myGen = clientGeneration
+            stateLock.unlock()
+
+            if prevFd >= 0 {
+                Darwin.shutdown(prevFd, SHUT_RDWR)
+            }
 
             DispatchQueue.main.async {
                 self.isConnected = true
                 self.statusText = "ĐÃ KẾT NỐI PC (USB HID < 0.5ms) — Vào game chơi ngay!"
             }
 
-            handleClient(cfd)
+            clientQueue.async { [weak self] in
+                guard let self = self else {
+                    Darwin.close(cfd)
+                    return
+                }
+                self.handleClient(cfd)
+                Darwin.close(cfd)
 
-            Darwin.close(cfd)
-            if clientFd == cfd { clientFd = -1 }
-            IOHIDBridge.shared().liftAllFingers()
+                var becameDisconnected = false
+                self.stateLock.lock()
+                if self.clientFd == cfd && self.clientGeneration == myGen {
+                    self.clientFd = -1
+                    becameDisconnected = true
+                }
+                self.stateLock.unlock()
 
-            DispatchQueue.main.async {
-                self.isConnected = false
-                self.statusText = "Chờ PC kết nối lại trên cổng \(Self.defaultPort)..."
+                IOHIDBridge.shared().liftAllFingers()
+                if becameDisconnected {
+                    DispatchQueue.main.async {
+                        self.isConnected = false
+                        self.statusText = "Chờ PC kết nối lại trên cổng \(Self.defaultPort)..."
+                    }
+                }
             }
         }
     }
@@ -218,7 +308,6 @@ final class HIDServer: ObservableObject {
             let bodyBytes = Int(count) * MemoryLayout<MobiladorContactWire>.size
 
             if count > 10 {
-                // Drain oversized unexpected frame safely
                 var junk = [UInt8](repeating: 0, count: bodyBytes)
                 let okJunk = junk.withUnsafeMutableBytes { ptr in
                     readExact(fd, into: ptr.baseAddress!, count: bodyBytes)
@@ -234,6 +323,11 @@ final class HIDServer: ObservableObject {
                 if !okBody { break }
             }
 
+            // Heartbeat / keepalive ping (flags bit 1 = 0x02): keep connection alive without lifting fingers
+            if (flags & 0x02) != 0 {
+                continue
+            }
+
             let panicClear = (flags & 0x01) != 0
             contacts.withUnsafeBufferPointer { ptr in
                 IOHIDBridge.shared().dispatchContacts(ptr.baseAddress, count: clampedCount, panicClear: panicClear)
@@ -241,7 +335,7 @@ final class HIDServer: ObservableObject {
 
             localPkts &+= 1
             let nowNs = DispatchTime.now().uptimeNanoseconds
-            if nowNs - lastUiUpdate >= 250_000_000 {
+            if nowNs - lastUiUpdate >= 200_000_000 {
                 lastUiUpdate = nowNs
                 let snap = localPkts
                 DispatchQueue.main.async {

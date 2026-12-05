@@ -1,18 +1,22 @@
-# MobiladorSender (iOS USB ReplayKit Video Sender)
+# Mobilador X — All-in-One iOS IPA (iOS 14.0 – 27.x)
 
-Truyền hình ảnh H.264 phần cứng (`VideoToolbox`, 0 B-frame, 60fps) trực tiếp qua cáp USB (`usbmuxd` → port `7788`, giao thức `MOBV` 24-byte) sang `MobiladorCore.exe` trên Windows mà **không cần Wi-Fi / AirPlay**.
+1 file IPA duy nhất (**`MobiladorX_AllInOne.ipa`**) tích hợp cả 2 chức năng:
+1. **Truyền hình USB siêu mượt (Port `7788`, ReplayKit + VideoToolbox H.264, 60fps, 0 Wi-Fi)** — dùng cho **tất cả iOS 14.0 – 27.x**.
+2. **Cầu cảm ứng đa điểm 10 ngón (Port `27184`, Dual-Backend Kernel `IOHIDUserDevice` + `IOHIDEventSystemClient`)** — tự động chạy nền ngay khi mở app cho **iOS 14.0 – 17.0 (TrollStore)** (và tùy chọn trên iOS 17.0–17.3).
 
-## Cách build file `.ipa` không cần máy Mac (GitHub Actions miễn phí)
-1. Tạo 1 repo mới trên GitHub (Private hoặc Public đều được).
-2. Đẩy toàn bộ thư mục `ios_sender/` lên repo, copy `.github/workflows/build-ipa.yml` ra thư mục gốc `.github/workflows/build-ipa.yml` của repo (hoặc đẩy cả thư mục này làm root repo).
-3. Vào tab **Actions** → chạy workflow **`Build MobiladorSender Unsigned IPA`** (mất ~2 phút trên máy `macos-14` của GitHub).
-4. Tải artifact **`MobiladorSender-iOS-IPA`** để lấy file **`MobiladorSender.ipa`**.
+---
 
-## Cách cài lên iPhone
-- **Cá nhân (Apple ID miễn phí):** Cài `MobiladorSender.ipa` bằng **Sideloadly** hoặc **AltStore / SideStore**. App + Extension chiếm 2/3 App IDs miễn phí.
-- **Thương mại cho khách:** Build signed trên Apple Developer ($99/năm) để phát qua **TestFlight** (90 ngày, cài 1 chạm) hoặc ký P12/Ad-hoc.
+## Cách build file `MobiladorX_AllInOne.ipa` bằng GitHub Actions (không cần máy Mac)
+1. Push thư mục `ios_sender/` lên GitHub repo.
+2. Vào tab **Actions** → chạy workflow **`Build Mobilador X All-in-One IPA`**.
+3. Tải artifact **`MobiladorX-AllInOne-IPA`** để lấy 1 file duy nhất: **`MobiladorX_AllInOne.ipa`**.
 
-## Cách chạy
-1. Cắm cáp USB iPhone vào Windows PC và mở `MobiladorCore.exe`.
-2. Trên iPhone, mở app **Mobilador USB** → bấm nút tròn giữa màn hình → chọn **Bắt đầu truyền phát**.
-3. `MobiladorCore.exe` tự động bắt được luồng USB sau ~1 giây và chuyển HUD sang **`[USB]`** (xanh lá).
+---
+
+## Cách cài lên iPhone (chỉ 1 file duy nhất!)
+- **iOS 14.0 – 17.0 (cần cả Truyền hình USB + Cảm ứng HID 10 ngón):**
+  - Cài **`MobiladorX_AllInOne.ipa`** bằng **TrollStore** (TrollStore cài thẳng file `.ipa` và giữ nguyên toàn bộ quyền HID).
+  - Mở app **Mobilador X** → có thể qua tab **Cảm Ứng HID** bấm **"Test chạm ảo vào ô kiểm tra"** để xác nhận ô chuyển xanh → quay về tab **Truyền Hình USB** bấm nút tròn **Bắt đầu truyền phát** → vào game chơi.
+- **iOS 17.4 – 27.x (PC CoreDevice tự điều khiển cảm ứng USB):**
+  - Cài **`MobiladorX_AllInOne.ipa`** bằng **Sideloadly / AltStore / SideStore / TestFlight** (tự ký lại bằng Apple ID, giữ nguyên Truyền hình USB ReplayKit).
+  - Cắm cáp USB vào Windows mở `MobiladorCore.exe`, mở app **Mobilador X** bấm nút tròn **Bắt đầu truyền phát** → vào game chơi ngay.

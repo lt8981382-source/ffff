@@ -278,6 +278,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
             clientFd = cfd
             forceNextKeyframe = true
             pendingSendCount = 0
+            pendingAudioCount = 0
             let stopped = isStopped
             os_unfair_lock_unlock(&stateLock)
 
