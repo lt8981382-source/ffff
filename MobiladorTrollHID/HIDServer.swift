@@ -10,6 +10,7 @@ final class HIDServer: ObservableObject {
     @Published var isListening = false
     @Published var isConnected = false
     @Published var isHidReady = false
+    @Published var isUnsandboxed = true
     @Published var packetsReceived: UInt64 = 0
     @Published var backendMode: Int = 0 {
         didSet {
@@ -53,6 +54,7 @@ final class HIDServer: ObservableObject {
         let bridge = IOHIDBridge.shared()
         DispatchQueue.main.async {
             self.isHidReady = bridge.ready
+            self.isUnsandboxed = bridge.unsandboxed
             self.activeBackendName = bridge.activeBackendName
             self.diagnosticText = bridge.diagnosticText
         }
@@ -101,6 +103,12 @@ final class HIDServer: ObservableObject {
             usleep(45_000)
             c.touching = 0
             IOHIDBridge.shared().dispatchContacts(&c, count: 1, panicClear: false)
+            let diag = IOHIDBridge.shared().diagnosticText
+            let name = IOHIDBridge.shared().activeBackendName
+            DispatchQueue.main.async {
+                self.diagnosticText = diag
+                self.activeBackendName = name
+            }
         }
     }
 
@@ -345,8 +353,12 @@ final class HIDServer: ObservableObject {
             if nowNs - lastUiUpdate >= 200_000_000 {
                 lastUiUpdate = nowNs
                 let snap = localPkts
+                let diag = IOHIDBridge.shared().diagnosticText
+                let name = IOHIDBridge.shared().activeBackendName
                 DispatchQueue.main.async {
                     self.packetsReceived = snap
+                    self.diagnosticText = diag
+                    self.activeBackendName = name
                 }
             }
         }

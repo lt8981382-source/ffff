@@ -244,6 +244,12 @@ struct ContentView: View {
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundColor(Color(white: 0.62))
 
+                if hidServer.isListening && !hidServer.isUnsandboxed {
+                    Text("CẢNH BÁO: App đang chạy trong Sandbox (cài bằng Sideloadly/AltStore)! iOS 14–16 BẮT BUỘC cài file IPA này bằng TrollStore mới gửi được cảm ứng.")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.red)
+                }
+
                 HStack {
                     Text("Gói cảm ứng từ PC:")
                         .font(.system(size: 12))

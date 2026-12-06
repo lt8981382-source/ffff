@@ -4,6 +4,7 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <dlfcn.h>
 #import <mach/mach_time.h>
+#import <unistd.h>
 
 typedef CFTypeRef IOHIDEventRef;
 typedef CFTypeRef IOHIDEventSystemClientRef;
@@ -57,11 +58,17 @@ typedef void (*fn_IOHIDEventSetIntegerValue)(IOHIDEventRef event, uint32_t field
 typedef void (*fn_IOHIDEventSetFloatValue)(IOHIDEventRef event, uint32_t field, IOHIDFloat value);
 typedef void (*fn_IOHIDEventSetSenderID)(IOHIDEventRef event, uint64_t senderID);
 
-// IOHIDUserDevice (Kernel Virtual HID Digitizer — bypasses backboardd user-client SenderID drops on iOS 15-17!)
+// IOHIDUserDevice (Kernel Virtual HID Digitizer — requires SetDispatchQueue + Activate on iOS 14-17!)
 typedef IOHIDUserDeviceRef (*fn_IOHIDUserDeviceCreateWithProperties)(
     CFAllocatorRef allocator, CFDictionaryRef properties, uint32_t options);
 typedef IOHIDUserDeviceRef (*fn_IOHIDUserDeviceCreate)(
     CFAllocatorRef allocator, CFDictionaryRef properties);
+typedef void (*fn_IOHIDUserDeviceSetDispatchQueue)(
+    IOHIDUserDeviceRef device, dispatch_queue_t queue);
+typedef void (*fn_IOHIDUserDeviceActivate)(
+    IOHIDUserDeviceRef device);
+typedef void (*fn_IOHIDUserDeviceScheduleWithRunLoop)(
+    IOHIDUserDeviceRef device, CFRunLoopRef runLoop, CFStringRef runLoopMode);
 typedef int32_t (*fn_IOHIDUserDeviceHandleReportWithTimeStamp)(
     IOHIDUserDeviceRef device, uint64_t timestamp, const uint8_t *report, CFIndex reportLength);
 typedef int32_t (*fn_IOHIDUserDeviceHandleReport)(
@@ -168,9 +175,13 @@ static NSData *BuildMultitouchReportDescriptor(void) {
 
 @implementation IOHIDBridge {
     void *_iokitHandle;
+    BOOL _unsandboxed;
+    int32_t _lastReportStatus;
 
     // Backend 1: Kernel Virtual HID Digitizer (IOHIDUserDevice)
     IOHIDUserDeviceRef _userDevice;
+    dispatch_queue_t _userDevQueue;
+    BOOL _userDeviceFailedAtRuntime;
     fn_IOHIDUserDeviceHandleReportWithTimeStamp _handleReportTs;
     fn_IOHIDUserDeviceHandleReport _handleReport;
 
@@ -205,12 +216,18 @@ static NSData *BuildMultitouchReportDescriptor(void) {
 }
 
 - (void)initKernelVirtualTouchscreen {
-    if (!_iokitHandle) return;
+    if (!_iokitHandle || _userDevice != NULL) return;
 
     fn_IOHIDUserDeviceCreateWithProperties createWithProps =
         (fn_IOHIDUserDeviceCreateWithProperties)dlsym(_iokitHandle, "IOHIDUserDeviceCreateWithProperties");
     fn_IOHIDUserDeviceCreate createLegacy =
         (fn_IOHIDUserDeviceCreate)dlsym(_iokitHandle, "IOHIDUserDeviceCreate");
+    fn_IOHIDUserDeviceSetDispatchQueue setQueue =
+        (fn_IOHIDUserDeviceSetDispatchQueue)dlsym(_iokitHandle, "IOHIDUserDeviceSetDispatchQueue");
+    fn_IOHIDUserDeviceActivate activateDev =
+        (fn_IOHIDUserDeviceActivate)dlsym(_iokitHandle, "IOHIDUserDeviceActivate");
+    fn_IOHIDUserDeviceScheduleWithRunLoop schedRunLoop =
+        (fn_IOHIDUserDeviceScheduleWithRunLoop)dlsym(_iokitHandle, "IOHIDUserDeviceScheduleWithRunLoop");
     _handleReportTs =
         (fn_IOHIDUserDeviceHandleReportWithTimeStamp)dlsym(_iokitHandle, "IOHIDUserDeviceHandleReportWithTimeStamp");
     _handleReport =
@@ -236,11 +253,28 @@ static NSData *BuildMultitouchReportDescriptor(void) {
         @"ReportInterval" : @(4000)
     };
 
+    BOOL usedModern = NO;
     if (createWithProps) {
         _userDevice = createWithProps(kCFAllocatorDefault, (__bridge CFDictionaryRef)props, 0);
+        if (_userDevice) {
+            usedModern = YES;
+        }
     }
     if (!_userDevice && createLegacy) {
         _userDevice = createLegacy(kCFAllocatorDefault, (__bridge CFDictionaryRef)props);
+    }
+    if (_userDevice) {
+        if (!_userDevQueue) {
+            _userDevQueue = dispatch_queue_create("com.mobilador.trollhid.userdev", DISPATCH_QUEUE_SERIAL);
+        }
+        // CRITICAL: On iOS 14-17, IOHIDUserDeviceCreateWithProperties stays inert until SetDispatchQueue + Activate!
+        if (usedModern && setQueue && activateDev) {
+            setQueue(_userDevice, _userDevQueue);
+            activateDev(_userDevice);
+        } else if (schedRunLoop) {
+            schedRunLoop(_userDevice, CFRunLoopGetMain(), kCFRunLoopCommonModes);
+        }
+        _userDeviceFailedAtRuntime = NO;
     }
 }
 
@@ -381,11 +415,18 @@ static NSData *BuildMultitouchReportDescriptor(void) {
     if (self) {
         _senderID = kMobiladorFallbackSenderID;
         _senderIDVerified = NO;
+        _unsandboxed = (access("/var/mobile/Library/Preferences", R_OK) == 0);
+        _lastReportStatus = 0;
+        _userDeviceFailedAtRuntime = NO;
         _preferredBackend = MobiladorHIDBackendAuto;
         _iokitHandle = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
         if (_iokitHandle) {
-            // Safe default: initialize standard IOHIDEventSystemClient ONLY (never auto-create IOHIDUserDevice on launch,
-            // because virtual HID device creation can destabilize backboardd on some iOS 15/16 builds; opt-in via Kernel HID!)
+            // Backend 1: On TrollStore (unsandboxed), create & ACTIVATE Kernel Virtual Touchscreen (without Built-In=YES!)
+            if (_unsandboxed) {
+                [self initKernelVirtualTouchscreen];
+            }
+
+            // Backend 2: Standard IOHIDEventSystemClient + read-only IORegistry real hardware SenderID
             fn_IOHIDEventSystemClientCreate createClient =
                 (fn_IOHIDEventSystemClientCreate)dlsym(_iokitHandle, "IOHIDEventSystemClientCreate");
             _dispatchEvent =
@@ -425,24 +466,36 @@ static NSData *BuildMultitouchReportDescriptor(void) {
 }
 
 - (void)refreshDiagnosticText {
-    _diagnosticText = [NSString stringWithFormat:@"UserDev=%@ | EventSys=%@ | Sender=%@ (0x%llX)",
-                       _userDevice ? @"OK" : @"OFF",
+    _diagnosticText = [NSString stringWithFormat:@"TS=%@ | UserDev=%@(0x%X) | EventSys=%@ | Sender=%@(0x%llX)",
+                       _unsandboxed ? @"OK" : @"SANDBOX",
+                       _userDevice ? (_userDeviceFailedAtRuntime ? @"ERR" : @"OK") : @"NO",
+                       (unsigned int)_lastReportStatus,
                        _client ? @"OK" : @"NO",
-                       _senderIDVerified ? @"REAL" : @"FALLBACK",
+                       _senderIDVerified ? @"REAL" : @"FB",
                        _senderID];
 }
 
 - (void)setPreferredBackend:(MobiladorHIDBackendMode)preferredBackend {
     _preferredBackend = preferredBackend;
-    // Lazy-create Kernel IOHIDUserDevice ONLY if user explicitly switches to Kernel HID mode!
-    if (preferredBackend == MobiladorHIDBackendUserDevice && !_userDevice) {
-        [self initKernelVirtualTouchscreen];
+    if (preferredBackend == MobiladorHIDBackendUserDevice) {
+        _userDeviceFailedAtRuntime = NO;
+        if (!_userDevice) {
+            [self initKernelVirtualTouchscreen];
+        }
     }
     [self refreshDiagnosticText];
 }
 
+- (BOOL)unsandboxed {
+    return _unsandboxed;
+}
+
+- (int32_t)lastReportStatus {
+    return _lastReportStatus;
+}
+
 - (BOOL)userDeviceReady {
-    return (_userDevice != NULL);
+    return (_userDevice != NULL && !_userDeviceFailedAtRuntime);
 }
 
 - (BOOL)eventSystemReady {
@@ -469,7 +522,10 @@ static NSData *BuildMultitouchReportDescriptor(void) {
     if (_preferredBackend == MobiladorHIDBackendUserDevice) {
         return (_userDevice != NULL);
     }
-    return NO;
+    if (_preferredBackend == MobiladorHIDBackendEventSystem) {
+        return NO;
+    }
+    return (_userDevice != NULL && !_userDeviceFailedAtRuntime);
 }
 
 - (NSString *)activeBackendName {
@@ -527,10 +583,18 @@ static NSData *BuildMultitouchReportDescriptor(void) {
     if (slotCount == 0) return;
     report[61] = slotCount;
 
+    int32_t ret = -1;
     if (_handleReportTs) {
-        _handleReportTs(_userDevice, ts, report, (CFIndex)sizeof(report));
+        ret = _handleReportTs(_userDevice, ts, report, (CFIndex)sizeof(report));
     } else if (_handleReport) {
-        _handleReport(_userDevice, report, (CFIndex)sizeof(report));
+        ret = _handleReport(_userDevice, report, (CFIndex)sizeof(report));
+    }
+    if (ret != _lastReportStatus) {
+        _lastReportStatus = ret;
+        if (ret != 0 && _preferredBackend == MobiladorHIDBackendAuto) {
+            _userDeviceFailedAtRuntime = YES;
+        }
+        [self refreshDiagnosticText];
     }
 }
 

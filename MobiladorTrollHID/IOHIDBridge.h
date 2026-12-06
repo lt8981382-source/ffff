@@ -25,10 +25,12 @@ typedef NS_ENUM(NSInteger, MobiladorHIDBackendMode) {
 + (instancetype)shared;
 
 @property (nonatomic, readonly) BOOL ready;
+@property (nonatomic, readonly) BOOL unsandboxed;
 @property (nonatomic, readonly) BOOL userDeviceReady;
 @property (nonatomic, readonly) BOOL eventSystemReady;
 @property (nonatomic, readonly) BOOL senderIDVerified;
 @property (nonatomic, readonly) uint64_t senderID;
+@property (nonatomic, readonly) int32_t lastReportStatus;
 @property (nonatomic, assign) MobiladorHIDBackendMode preferredBackend;
 @property (nonatomic, readonly, copy) NSString *activeBackendName;
 @property (nonatomic, readonly, copy) NSString *diagnosticText;

@@ -34,5 +34,9 @@
     <true/>
     <key>com.apple.iohid.system</key>
     <true/>
+    <key>com.apple.security.iokit-user-client-class</key>
+    <array>
+        <string>IOHIDResourceDeviceUserClient</string>
+    </array>
 </dict>
 </plist>
