@@ -185,14 +185,14 @@ struct ContentView: View {
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(Color(white: 0.78))
                     Spacer()
-                    if iosMajorVersion >= 18 {
+                    if iosMajorVersion >= 18 || (iosMajorVersion == 17 && ProcessInfo.processInfo.operatingSystemVersion.minorVersion >= 4) {
                         Text("PC CoreDevice tự động")
                             .font(.system(size: 12, weight: .bold))
                             .foregroundColor(.green)
                     } else {
-                        Text(hidServer.isConnected ? "ĐÃ KẾT NỐI (:27184)" : (IOHIDBridge.shared().ready ? "Sẵn sàng (:27184)" : "Cần cài qua TrollStore"))
+                        Text(hidServer.isConnected ? "ĐÃ KẾT NỐI (:27184)" : (hidServer.isHidReady ? "Sẵn sàng (:27184)" : "Cần cài qua TrollStore"))
                             .font(.system(size: 12, weight: .bold))
-                            .foregroundColor(hidServer.isConnected ? .green : (IOHIDBridge.shared().ready ? .yellow : .orange))
+                            .foregroundColor(hidServer.isConnected ? .green : (hidServer.isHidReady ? .yellow : .orange))
                     }
                 }
                 Text(iosMajorVersion >= 18
@@ -236,7 +236,7 @@ struct ContentView: View {
                     Spacer()
                     Text(hidServer.activeBackendName)
                         .font(.system(size: 12, weight: .bold))
-                        .foregroundColor(IOHIDBridge.shared().ready ? .green : .red)
+                        .foregroundColor(hidServer.isHidReady ? .green : .orange)
                         .lineLimit(1)
                 }
 

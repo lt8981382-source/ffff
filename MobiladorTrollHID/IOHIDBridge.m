@@ -221,6 +221,8 @@ static NSData *BuildMultitouchReportDescriptor(void) {
     }
 
     NSData *descriptor = BuildMultitouchReportDescriptor();
+    // NOTE: Do NOT set @"Built-In": @YES on virtual IOHIDUserDevice — on iOS 15/16 claiming Built-In SPI touchscreen
+    // collides with AppleMultitouchSPI and can panic/crash backboardd (causing SpringBoard respring)!
     NSDictionary *props = @{
         @"ReportDescriptor" : descriptor,
         @"Transport" : @"Virtual",
@@ -230,8 +232,6 @@ static NSData *BuildMultitouchReportDescriptor(void) {
         @"PrimaryUsagePage" : @(0x0D),
         @"PrimaryUsage" : @(0x04),
         @"DisplayIntegrated" : @YES,
-        @"Built-In" : @YES,
-        @"Authenticated" : @YES,
         @"MaxInputReportSize" : @(64),
         @"ReportInterval" : @(4000)
     };
@@ -329,21 +329,21 @@ static NSData *BuildMultitouchReportDescriptor(void) {
     if (outVerified) *outVerified = NO;
     if (!_iokitHandle) return kMobiladorFallbackSenderID;
 
-    // Tier 1: Query IOHIDEventSystemClient services with explicit Digitizer matching
+    // Tier 1: Direct IORegistry hardware touchscreen discovery (read-only, 100% safe, never mutates backboardd state!)
+    uint64_t regID = [self discoverSenderIDFromIORegistry];
+    if (regID != 0) {
+        if (outVerified) *outVerified = YES;
+        return regID;
+    }
+
+    // Tier 2: Query IOHIDEventSystemClient services (read-only CopyServices without SetMatching)
     if (_client) {
-        fn_IOHIDEventSystemClientSetMatching setMatching =
-            (fn_IOHIDEventSystemClientSetMatching)dlsym(_iokitHandle, "IOHIDEventSystemClientSetMatching");
         fn_IOHIDEventSystemClientCopyServices copyServices =
             (fn_IOHIDEventSystemClientCopyServices)dlsym(_iokitHandle, "IOHIDEventSystemClientCopyServices");
         fn_IOHIDServiceClientConformsTo conformsTo =
             (fn_IOHIDServiceClientConformsTo)dlsym(_iokitHandle, "IOHIDServiceClientConformsTo");
         fn_IOHIDServiceClientGetRegistryID getRegID =
             (fn_IOHIDServiceClientGetRegistryID)dlsym(_iokitHandle, "IOHIDServiceClientGetRegistryID");
-
-        if (setMatching) {
-            NSDictionary *digitizerMatch = @{ @"PrimaryUsagePage" : @(0x0D) };
-            setMatching(_client, (__bridge CFDictionaryRef)digitizerMatch);
-        }
 
         if (copyServices && getRegID) {
             CFArrayRef services = copyServices(_client);
@@ -373,13 +373,6 @@ static NSData *BuildMultitouchReportDescriptor(void) {
         }
     }
 
-    // Tier 2: Direct IORegistry hardware touchscreen discovery
-    uint64_t regID = [self discoverSenderIDFromIORegistry];
-    if (regID != 0) {
-        if (outVerified) *outVerified = YES;
-        return regID;
-    }
-
     return kMobiladorFallbackSenderID;
 }
 
@@ -391,12 +384,8 @@ static NSData *BuildMultitouchReportDescriptor(void) {
         _preferredBackend = MobiladorHIDBackendAuto;
         _iokitHandle = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
         if (_iokitHandle) {
-            // Backend 1: Try Kernel Virtual HID Touchscreen first
-            [self initKernelVirtualTouchscreen];
-
-            // Backend 2: Direct IOHIDEventSystemClient (Admin type first, legacy fallback)
-            fn_IOHIDEventSystemClientCreateWithType createWithType =
-                (fn_IOHIDEventSystemClientCreateWithType)dlsym(_iokitHandle, "IOHIDEventSystemClientCreateWithType");
+            // Safe default: initialize standard IOHIDEventSystemClient ONLY (never auto-create IOHIDUserDevice on launch,
+            // because virtual HID device creation can destabilize backboardd on some iOS 15/16 builds; opt-in via Kernel HID!)
             fn_IOHIDEventSystemClientCreate createClient =
                 (fn_IOHIDEventSystemClientCreate)dlsym(_iokitHandle, "IOHIDEventSystemClientCreate");
             _dispatchEvent =
@@ -414,14 +403,8 @@ static NSData *BuildMultitouchReportDescriptor(void) {
             _setSenderID =
                 (fn_IOHIDEventSetSenderID)dlsym(_iokitHandle, "IOHIDEventSetSenderID");
 
-            if (_dispatchEvent && _createDigitizer && _createFinger && _appendEvent) {
-                if (createWithType) {
-                    // 0 = kIOHIDEventSystemClientTypeAdmin
-                    _client = createWithType(kCFAllocatorDefault, 0, NULL);
-                }
-                if (!_client && createClient) {
-                    _client = createClient(kCFAllocatorDefault);
-                }
+            if (createClient && _dispatchEvent && _createDigitizer && _createFinger && _appendEvent) {
+                _client = createClient(kCFAllocatorDefault);
                 if (_client) {
                     BOOL verified = NO;
                     _senderID = [self discoverTouchscreenSenderID:&verified];
@@ -436,13 +419,26 @@ static NSData *BuildMultitouchReportDescriptor(void) {
             _lastRawX[i] = 32767;
             _lastRawY[i] = 32767;
         }
-        _diagnosticText = [NSString stringWithFormat:@"UserDev=%@ | EventSys=%@ | Sender=%@ (0x%llX)",
-                           _userDevice ? @"OK" : @"NO",
-                           _client ? @"OK" : @"NO",
-                           _senderIDVerified ? @"REAL" : @"FALLBACK",
-                           _senderID];
+        [self refreshDiagnosticText];
     }
     return self;
+}
+
+- (void)refreshDiagnosticText {
+    _diagnosticText = [NSString stringWithFormat:@"UserDev=%@ | EventSys=%@ | Sender=%@ (0x%llX)",
+                       _userDevice ? @"OK" : @"OFF",
+                       _client ? @"OK" : @"NO",
+                       _senderIDVerified ? @"REAL" : @"FALLBACK",
+                       _senderID];
+}
+
+- (void)setPreferredBackend:(MobiladorHIDBackendMode)preferredBackend {
+    _preferredBackend = preferredBackend;
+    // Lazy-create Kernel IOHIDUserDevice ONLY if user explicitly switches to Kernel HID mode!
+    if (preferredBackend == MobiladorHIDBackendUserDevice && !_userDevice) {
+        [self initKernelVirtualTouchscreen];
+    }
+    [self refreshDiagnosticText];
 }
 
 - (BOOL)userDeviceReady {
@@ -473,10 +469,7 @@ static NSData *BuildMultitouchReportDescriptor(void) {
     if (_preferredBackend == MobiladorHIDBackendUserDevice) {
         return (_userDevice != NULL);
     }
-    if (_preferredBackend == MobiladorHIDBackendEventSystem) {
-        return NO;
-    }
-    return (_userDevice != NULL);
+    return NO;
 }
 
 - (NSString *)activeBackendName {

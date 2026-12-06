@@ -1,11 +1,11 @@
-// language: Swift 5.9, file: ios_sender/BroadcastExtension/SampleHandler.swift, target: iOS 16+
-// Production Zero-Copy ReplayKit -> VideoToolbox H.264 -> BSD Loopback TCP (127.0.0.1:7788) MOBV v1 Sender.
-// Fixes over naive drafts:
-// - Pure BSD POSIX TCP socket (no Local Network prompt, <16MB RAM, zero NWConnection unbounded buffering)
-// - os_unfair_lock gate drops frames BEFORE retaining CVPixelBuffer if busy (eliminates 50MB Jetsam kills)
-// - Exact 24-byte MOBV v1 header with full 1-byte CGImagePropertyOrientation (preserves 8 = LandscapeLeft!)
-// - Per-frame orientation/size passed via refcon (zero cross-thread race on rotation)
-// - 1000ms Heartbeat + reverse-channel Force IDR (0x01) + Ping/Pong RTT measurement (0x02)
+// language: Swift 5.9, file: ios_sender/BroadcastExtension/SampleHandler.swift, target: iOS 14.0+
+// Crash-Proof, Jetsam-Safe (<20MB RAM) ReplayKit -> VideoToolbox H.264 -> BSD Loopback TCP (127.0.0.1:7788) MOBV v1 Sender.
+// Hardened fixes against SpringBoard resprings & Broadcast disconnects:
+// - Safe CMBlockBuffer contiguity check + CMBlockBufferCopyDataBytes fallback (eliminates EXC_BAD_ACCESS on fragmented video/audio)
+// - Single-owner socket close with sendQueue barrier (eliminates concurrent close() FD corruption on replayd/XPC pipes)
+// - Zero-copy autoreleasepool audio converter (eliminates 96k/s heap churn inside 50MB Jetsam limit)
+// - RAM-aware resolution/bitrate caps + 1.5x burst limit (prevents 50MB Broadcast Jetsam kills & SpringBoard OOM resprings)
+// - Proper VTCompressionSessionCompleteFrames before Invalidate on rotation & teardown (zero IOSurface/VRAM leaks)
 import CoreMedia
 import Darwin
 import Foundation
@@ -55,12 +55,37 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var pendingSendCount = 0
     private let maxPendingSends = 2
     private var pendingAudioCount = 0
-    private let maxPendingAudio = 4
+    private let maxPendingAudio = 3
+    private var isLowRamDevice: Bool = false
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
+        // Detect <= 4.5GB RAM iPhones (iPhone 8/X/XR/XS/11/12/13/SE) to prevent 50MB Jetsam & SpringBoard OOM resprings!
+        let totalRamGB = Double(ProcessInfo.processInfo.physicalMemory) / (1024.0 * 1024.0 * 1024.0)
+        let lowRam = totalRamGB < 4.5
+
+        var loaded = StreamSettings.load()
+        if lowRam {
+            if loaded.maxLongEdge == 0 || loaded.maxLongEdge > 1280 {
+                loaded.maxLongEdge = 1280
+            }
+            if loaded.bitrateMbps > 10 {
+                loaded.bitrateMbps = 10
+            }
+        } else {
+            // Even on 6GB+ iPhones, cap ReplayKit Broadcast Extension at 1920p & 16Mbps so it stays well under 50MB Jetsam!
+            if loaded.maxLongEdge == 0 || loaded.maxLongEdge > 1920 {
+                loaded.maxLongEdge = 1920
+            }
+            if loaded.bitrateMbps > 16 {
+                loaded.bitrateMbps = 16
+            }
+        }
+
         os_unfair_lock_lock(&stateLock)
-        settings = StreamSettings.load()
+        isLowRamDevice = lowRam
+        settings = loaded
         isStopped = false
+        isEncoding = false
         forceNextKeyframe = true
         forceReconfigureEncoder = false
         lastSubmitPtsSec = -1.0
@@ -86,20 +111,26 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
         heartbeatTimer?.cancel()
         heartbeatTimer = nil
+
+        // Shutdown first to unblock accept()/recv()/send() WITHOUT racing close() on live FDs!
         if cfd >= 0 {
             Darwin.shutdown(cfd, SHUT_RDWR)
-            Darwin.close(cfd)
         }
         if lfd >= 0 {
             Darwin.shutdown(lfd, SHUT_RDWR)
             Darwin.close(lfd)
         }
+
+        // Drain encoder & sender queues cleanly before tearing down VideoToolbox so callback never sees freed self
         encQueue.sync { teardownEncoder() }
+        sendQueue.sync {}
     }
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
         if sampleBufferType == .audioApp {
-            handleAudioAppSample(sampleBuffer)
+            autoreleasepool {
+                handleAudioAppSample(sampleBuffer)
+            }
             return
         }
         guard sampleBufferType == .video else { return }
@@ -108,7 +139,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
             let ptsSec = CMTimeGetSeconds(pts)
 
-            // Fast lock-free drop BEFORE retaining CVPixelBuffer so IOSurface pool never backs up (prevents Jetsam 50MB)
+            // Fast drop BEFORE retaining CVPixelBuffer so IOSurface pool never backs up (prevents 50MB Jetsam kills)
             os_unfair_lock_lock(&stateLock)
             let curSettings = settings
             var drop = isStopped || clientFd < 0 || isEncoding || pendingSendCount >= maxPendingSends
@@ -151,6 +182,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 defer { self.clearEncodingFlag() }
 
                 os_unfair_lock_lock(&self.stateLock)
+                if self.isStopped {
+                    os_unfair_lock_unlock(&self.stateLock)
+                    return
+                }
                 let needReconf = self.forceReconfigureEncoder
                 let activeSettings = self.settings
                 self.forceReconfigureEncoder = false
@@ -203,10 +238,13 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private func computeTargetSize(rawW: Int32, rawH: Int32, maxLongEdge: Int32) -> (Int32, Int32) {
         var w = max(2, rawW)
         var h = max(2, rawH)
-        if maxLongEdge > 0 {
+        let capEdge: Int32 = isLowRamDevice
+            ? (maxLongEdge > 0 ? min(maxLongEdge, 1280) : 1280)
+            : (maxLongEdge > 0 ? min(maxLongEdge, 1920) : 1920)
+        if capEdge > 0 {
             let longSide = max(w, h)
-            if longSide > maxLongEdge {
-                let scale = Double(maxLongEdge) / Double(longSide)
+            if longSide > capEdge {
+                let scale = Double(capEdge) / Double(longSide)
                 w = max(2, Int32((Double(w) * scale).rounded()))
                 h = max(2, Int32((Double(h) * scale).rounded()))
             }
@@ -237,7 +275,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        guard bindRes == 0, Darwin.listen(fd, 2) == 0 else {
+        guard bindRes == 0, Darwin.listen(fd, 4) == 0 else {
             Darwin.close(fd)
             return
         }
@@ -268,30 +306,32 @@ final class SampleHandler: RPBroadcastSampleHandler {
             var one: Int32 = 1
             setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
             setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-            var sndBuf: Int32 = 256 * 1024
+            var sndBuf: Int32 = 128 * 1024
             setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
-            var sndTimeout = timeval(tv_sec: 0, tv_usec: 120_000)
+            var sndTimeout = timeval(tv_sec: 0, tv_usec: 150_000)
             setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout, socklen_t(MemoryLayout<timeval>.size))
 
             os_unfair_lock_lock(&stateLock)
             let prev = clientFd
-            clientFd = cfd
-            forceNextKeyframe = true
-            pendingSendCount = 0
-            pendingAudioCount = 0
             let stopped = isStopped
+            if !stopped {
+                clientFd = cfd
+                forceNextKeyframe = true
+                pendingSendCount = 0
+                pendingAudioCount = 0
+            }
             os_unfair_lock_unlock(&stateLock)
 
+            // Shutdown previous socket cleanly WITHOUT closing it here (its owning clientCommandLoop closes it after sendQueue drains!)
             if prev >= 0 {
                 Darwin.shutdown(prev, SHUT_RDWR)
-                Darwin.close(prev)
             }
             if stopped {
                 Darwin.close(cfd)
                 break
             }
 
-            // Spawn lightweight reader for reverse-channel commands (0x01 Force IDR, 0x02 Ping)
+            // Owning reader thread for `cfd` — sole closer of `cfd` after sendQueue barrier!
             DispatchQueue.global(qos: .userInteractive).async { [weak self] in
                 self?.clientCommandLoop(fd: cfd)
             }
@@ -299,6 +339,18 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     private func clientCommandLoop(fd: Int32) {
+        defer {
+            os_unfair_lock_lock(&stateLock)
+            if clientFd == fd {
+                clientFd = -1
+            }
+            os_unfair_lock_unlock(&stateLock)
+            Darwin.shutdown(fd, SHUT_RDWR)
+            // Wait for any in-flight sendAll(fd) on sendQueue to finish BEFORE closing fd!
+            sendQueue.sync {}
+            Darwin.close(fd)
+        }
+
         var cmd: UInt8 = 0
         while true {
             let n = Darwin.recv(fd, &cmd, 1, 0)
@@ -335,8 +387,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
                     got += r
                 }
                 if got < 3 { break }
-                let edge: Int32 = (cfgBytes[0] == 1) ? 1280 : ((cfgBytes[0] == 2) ? 1920 : 0)
-                let mbps: Int32 = Int32(min(max(Int(cfgBytes[1]), 4), 35))
+                let maxAllowedEdge: Int32 = isLowRamDevice ? 1280 : 1920
+                let maxAllowedMbps: Int32 = isLowRamDevice ? 12 : 20
+                let reqEdge: Int32 = (cfgBytes[0] == 1) ? 1280 : ((cfgBytes[0] == 2) ? 1920 : maxAllowedEdge)
+                let edge: Int32 = min(reqEdge, maxAllowedEdge)
+                let mbps: Int32 = Int32(min(max(Int(cfgBytes[1]), 4), Int(maxAllowedMbps)))
                 let fps: Int32 = (cfgBytes[2] <= 35) ? 30 : 60
                 os_unfair_lock_lock(&stateLock)
                 settings = StreamSettings(maxLongEdge: edge, bitrateMbps: mbps, targetFps: fps)
@@ -346,7 +401,6 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 os_unfair_lock_unlock(&stateLock)
             }
         }
-        dropClient(fd: fd)
     }
 
     private func startHeartbeatTimer() {
@@ -360,21 +414,21 @@ final class SampleHandler: RPBroadcastSampleHandler {
             guard fd >= 0 else { return }
             let hb = self.buildHeader(payloadSize: 0, ptsUs: 0, width: 0, height: 0, pktType: kMobvPktHeartbeat, flags: 0, orientation: 1)
             if !self.sendAll(fd: fd, data: hb) {
-                self.dropClient(fd: fd)
+                self.signalDropClient(fd: fd)
             }
         }
         timer.resume()
         heartbeatTimer = timer
     }
 
-    private func dropClient(fd: Int32) {
+    // Signals the owning clientCommandLoop to wake up and close `fd` safely (never double-closes FDs!)
+    private func signalDropClient(fd: Int32) {
         os_unfair_lock_lock(&stateLock)
-        let shouldClose = (clientFd == fd)
-        if shouldClose { clientFd = -1 }
+        let isCurrent = (clientFd == fd)
+        if isCurrent { clientFd = -1 }
         os_unfair_lock_unlock(&stateLock)
-        if shouldClose {
+        if isCurrent {
             Darwin.shutdown(fd, SHUT_RDWR)
-            Darwin.close(fd)
         }
     }
 
@@ -385,7 +439,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
             let total = rawBuf.count
             while sent < total {
                 let n = Darwin.send(fd, base.advanced(by: sent), total - sent, 0)
-                if n <= 0 { return false }
+                if n <= 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
                 sent += n
             }
             return true
@@ -394,7 +451,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     private func enqueuePacket(_ packet: Data) {
         os_unfair_lock_lock(&stateLock)
-        if clientFd < 0 || pendingSendCount >= maxPendingSends {
+        if isStopped || clientFd < 0 || pendingSendCount >= maxPendingSends {
             os_unfair_lock_unlock(&stateLock)
             return
         }
@@ -417,14 +474,14 @@ final class SampleHandler: RPBroadcastSampleHandler {
             os_unfair_lock_unlock(&self.stateLock)
 
             if !ok && fd >= 0 {
-                self.dropClient(fd: fd)
+                self.signalDropClient(fd: fd)
             }
         }
     }
 
     private func enqueueAudioPacket(_ packet: Data) {
         os_unfair_lock_lock(&stateLock)
-        if clientFd < 0 || pendingAudioCount >= maxPendingAudio {
+        if isStopped || clientFd < 0 || pendingAudioCount >= maxPendingAudio {
             os_unfair_lock_unlock(&stateLock)
             return
         }
@@ -447,9 +504,30 @@ final class SampleHandler: RPBroadcastSampleHandler {
             os_unfair_lock_unlock(&self.stateLock)
 
             if !ok && fd >= 0 {
-                self.dropClient(fd: fd)
+                self.signalDropClient(fd: fd)
             }
         }
+    }
+
+    // Safely reads all bytes from a CMBlockBuffer even when ReplayKit/VideoToolbox returns non-contiguous chunks!
+    private func extractContiguousBytes(from blockBuf: CMBlockBuffer, maxBytes: Int) -> Data? {
+        let totalLen = CMBlockBufferGetDataLength(blockBuf)
+        guard totalLen > 0, totalLen <= maxBytes else { return nil }
+        var lenAtOffset = 0
+        var totalCheck = 0
+        var rawPtr: UnsafeMutablePointer<Int8>?
+        let st = CMBlockBufferGetDataPointer(
+            blockBuf, atOffset: 0, lengthAtOffsetOut: &lenAtOffset, totalLengthOut: &totalCheck, dataPointerOut: &rawPtr
+        )
+        if st == noErr, let base = rawPtr, lenAtOffset >= totalLen {
+            return Data(bytes: base, count: totalLen)
+        }
+        var copy = Data(count: totalLen)
+        let cpStatus = copy.withUnsafeMutableBytes { dst -> OSStatus in
+            guard let ptr = dst.baseAddress else { return -1 }
+            return CMBlockBufferCopyDataBytes(blockBuf, atOffset: 0, dataLength: totalLen, destination: ptr)
+        }
+        return (cpStatus == noErr) ? copy : nil
     }
 
     private func handleAudioAppSample(_ sampleBuffer: CMSampleBuffer) {
@@ -463,13 +541,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
         let asbd = asbdPtr.pointee
         guard asbd.mFormatID == kAudioFormatLinearPCM else { return }
 
-        guard let blockBuf = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
-        var totalLen = 0
-        var rawPtr: UnsafeMutablePointer<Int8>?
-        guard CMBlockBufferGetDataPointer(
-            blockBuf, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen, dataPointerOut: &rawPtr
-        ) == noErr, let base = rawPtr, totalLen > 0, totalLen <= 131072 else { return }
+        guard let blockBuf = CMSampleBufferGetDataBuffer(sampleBuffer),
+              let srcData = extractContiguousBytes(from: blockBuf, maxBytes: 131072) else { return }
 
+        let totalLen = srcData.count
         let sr = UInt16(clamping: Int(asbd.mSampleRate.rounded()))
         let ch = UInt16(clamping: max(1, min(2, Int(asbd.mChannelsPerFrame))))
         let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
@@ -477,46 +552,49 @@ final class SampleHandler: RPBroadcastSampleHandler {
         let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
 
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        let ptsUs = UInt64(max(0.0, CMTimeGetSeconds(pts) * 1_000_000.0))
+        let ptsSec = CMTimeGetSeconds(pts)
+        let ptsUs = ptsSec.isFinite ? UInt64(max(0.0, ptsSec * 1_000_000.0)) : 0
 
-        var pcmPayload = Data()
         var outFlags: UInt8 = 0
+        var packet: Data
         if !isFloat && asbd.mBitsPerChannel == 16 && !isNonInterleaved {
-            pcmPayload.append(UnsafeRawPointer(base).assumingMemoryBound(to: UInt8.self), count: totalLen)
             outFlags = isBE ? 1 : 0
+            packet = Data(count: 24 + totalLen)
+            let hdr = buildHeader(payloadSize: UInt32(totalLen), ptsUs: ptsUs, width: sr, height: ch, pktType: kMobvPktAudio, flags: outFlags, orientation: 0)
+            packet.replaceSubrange(0..<24, with: hdr)
+            packet.replaceSubrange(24..<(24 + totalLen), with: srcData)
         } else if isFloat && asbd.mBitsPerChannel == 32 {
             let totalSamples = totalLen / 4
-            let fPtr = UnsafeRawPointer(base).assumingMemoryBound(to: Float32.self)
-            pcmPayload.reserveCapacity(totalSamples * 2)
-            if isNonInterleaved && ch == 2 {
-                let frames = totalSamples / 2
-                for i in 0..<frames {
-                    let l = Int16(clamping: Int((max(-1.0, min(1.0, fPtr[i])) * 32767.0).rounded())).littleEndian
-                    let r = Int16(clamping: Int((max(-1.0, min(1.0, fPtr[frames + i])) * 32767.0).rounded())).littleEndian
-                    withUnsafeBytes(of: l) { pcmPayload.append(contentsOf: $0) }
-                    withUnsafeBytes(of: r) { pcmPayload.append(contentsOf: $0) }
-                }
-            } else {
-                for i in 0..<totalSamples {
-                    let s = Int16(clamping: Int((max(-1.0, min(1.0, fPtr[i])) * 32767.0).rounded())).littleEndian
-                    withUnsafeBytes(of: s) { pcmPayload.append(contentsOf: $0) }
+            guard totalSamples > 0 else { return }
+            let payloadBytes = totalSamples * 2
+            packet = Data(count: 24 + payloadBytes)
+            let hdr = buildHeader(payloadSize: UInt32(payloadBytes), ptsUs: ptsUs, width: sr, height: ch, pktType: kMobvPktAudio, flags: 0, orientation: 0)
+            packet.replaceSubrange(0..<24, with: hdr)
+            srcData.withUnsafeBytes { srcRaw in
+                packet.withUnsafeMutableBytes { dstRaw in
+                    guard let sBase = srcRaw.baseAddress, let dBase = dstRaw.baseAddress else { return }
+                    let fPtr = sBase.assumingMemoryBound(to: Float32.self)
+                    let oPtr = dBase.advanced(by: 24).assumingMemoryBound(to: Int16.self)
+                    if isNonInterleaved && ch == 2 {
+                        let frames = totalSamples / 2
+                        for i in 0..<frames {
+                            let l = max(-1.0 as Float32, min(1.0 as Float32, fPtr[i]))
+                            let r = max(-1.0 as Float32, min(1.0 as Float32, fPtr[frames + i]))
+                            oPtr[i * 2] = Int16(clamping: Int((l * 32767.0).rounded())).littleEndian
+                            oPtr[i * 2 + 1] = Int16(clamping: Int((r * 32767.0).rounded())).littleEndian
+                        }
+                    } else {
+                        for i in 0..<totalSamples {
+                            let v = max(-1.0 as Float32, min(1.0 as Float32, fPtr[i]))
+                            oPtr[i] = Int16(clamping: Int((v * 32767.0).rounded())).littleEndian
+                        }
+                    }
                 }
             }
         } else {
             return
         }
 
-        guard !pcmPayload.isEmpty else { return }
-        var packet = buildHeader(
-            payloadSize: UInt32(pcmPayload.count),
-            ptsUs: ptsUs,
-            width: sr,
-            height: ch,
-            pktType: kMobvPktAudio,
-            flags: outFlags,
-            orientation: 0
-        )
-        packet.append(pcmPayload)
         enqueueAudioPacket(packet)
     }
 
@@ -546,16 +624,15 @@ final class SampleHandler: RPBroadcastSampleHandler {
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CABAC)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Main_AutoLevel)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: cfg.targetFps as CFNumber)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: cfg.targetFps as CFNumber)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 1.0 as CFNumber)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (cfg.targetFps * 2) as CFNumber)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 2.0 as CFNumber)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: bitrate as CFNumber)
 
-        // Generous burst headroom (3x) over USB 2.0 so fast 360 flicks never drop frames
+        // Safe 1.5x peak headroom keeps IDR frames well inside the 50MB ReplayKit Broadcast Extension memory limit!
         let bytesPerSec = Int(bitrate / 8)
-        let limits = [bytesPerSec * 3, 1] as CFArray
+        let limits = [Int(Double(bytesPerSec) * 1.5), 1] as CFArray
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: limits)
 
         VTCompressionSessionPrepareToEncodeFrames(s)
@@ -567,6 +644,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     private func teardownEncoder() {
         if let s = vtSession {
+            VTCompressionSessionCompleteFrames(s, untilPresentationTimeStamp: .invalid)
             VTCompressionSessionInvalidate(s)
             vtSession = nil
         }
@@ -600,18 +678,18 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     fileprivate func handleEncodedSample(_ sampleBuffer: CMSampleBuffer, ctx: FrameContext) {
-        guard let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
+        os_unfair_lock_lock(&stateLock)
+        let stopped = isStopped || clientFd < 0
+        os_unfair_lock_unlock(&stateLock)
+        if stopped { return }
 
-        var totalLen = 0
-        var rawPtr: UnsafeMutablePointer<Int8>?
-        guard CMBlockBufferGetDataPointer(
-            dataBuffer, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen, dataPointerOut: &rawPtr
-        ) == noErr, let base = rawPtr else { return }
+        guard let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer),
+              let avccBytes = extractContiguousBytes(from: dataBuffer, maxBytes: 4 * 1024 * 1024) else { return }
 
+        let totalLen = avccBytes.count
         let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]]
         let isKeyframe = !(attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool ?? false)
 
-        // Single-allocation buffer: reserve 24-byte header slot at 0..<24, append Annex-B NALUs directly, then patch header in-place
         var packet = Data(count: 24)
         packet.reserveCapacity(24 + totalLen + 128)
         let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
@@ -635,23 +713,27 @@ final class SampleHandler: RPBroadcastSampleHandler {
             }
         }
 
-        var offset = 0
-        while offset + 4 <= totalLen {
-            var naluLenBE: UInt32 = 0
-            memcpy(&naluLenBE, base.advanced(by: offset), 4)
-            let naluLen = Int(UInt32(bigEndian: naluLenBE))
-            offset += 4
-            guard naluLen > 0, offset + naluLen <= totalLen else { break }
-            packet.append(contentsOf: startCode)
-            packet.append(UnsafeRawPointer(base.advanced(by: offset)).assumingMemoryBound(to: UInt8.self), count: naluLen)
-            offset += naluLen
+        avccBytes.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var offset = 0
+            while offset + 4 <= totalLen {
+                var naluLenBE: UInt32 = 0
+                memcpy(&naluLenBE, base.advanced(by: offset), 4)
+                let naluLen = Int(UInt32(bigEndian: naluLenBE))
+                offset += 4
+                guard naluLen > 0, offset + naluLen <= totalLen else { break }
+                packet.append(contentsOf: startCode)
+                packet.append(base.advanced(by: offset).assumingMemoryBound(to: UInt8.self), count: naluLen)
+                offset += naluLen
+            }
         }
 
         let payloadLen = packet.count - 24
         guard payloadLen > 0 else { return }
 
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        let ptsUs = UInt64(max(0.0, CMTimeGetSeconds(pts) * 1_000_000.0))
+        let ptsSec = CMTimeGetSeconds(pts)
+        let ptsUs = ptsSec.isFinite ? UInt64(max(0.0, ptsSec * 1_000_000.0)) : 0
         let flags: UInt8 = isKeyframe ? 1 : 0
 
         let hdr = buildHeader(

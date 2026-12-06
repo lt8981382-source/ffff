@@ -9,7 +9,7 @@ struct StreamSettings {
     var bitrateMbps: Int32   // 8..24 Mbps
     var targetFps: Int32     // 30 or 60 (ReplayKit system broadcast caps at 60fps on iOS)
 
-    static let `default` = StreamSettings(maxLongEdge: 1920, bitrateMbps: 16, targetFps: 60)
+    static let `default` = StreamSettings(maxLongEdge: 1920, bitrateMbps: 12, targetFps: 60)
 
     private static func store() -> UserDefaults {
         UserDefaults(suiteName: appGroupId) ?? UserDefaults.standard
@@ -18,7 +18,7 @@ struct StreamSettings {
     static func load() -> StreamSettings {
         let ud = store()
         let edge = ud.object(forKey: "mobv_max_long_edge") as? Int ?? 1920
-        let mbps = ud.object(forKey: "mobv_bitrate_mbps") as? Int ?? 16
+        let mbps = ud.object(forKey: "mobv_bitrate_mbps") as? Int ?? 12
         let fps = ud.object(forKey: "mobv_target_fps") as? Int ?? 60
         return StreamSettings(
             maxLongEdge: Int32(edge),

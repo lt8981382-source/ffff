@@ -9,18 +9,23 @@ final class HIDServer: ObservableObject {
 
     @Published var isListening = false
     @Published var isConnected = false
+    @Published var isHidReady = false
     @Published var packetsReceived: UInt64 = 0
     @Published var backendMode: Int = 0 {
         didSet {
+            guard running else { return }
             IOHIDBridge.shared().liftAllFingers()
             IOHIDBridge.shared().preferredBackend = MobiladorHIDBackendMode(rawValue: backendMode) ?? .auto
             activeBackendName = IOHIDBridge.shared().activeBackendName
+            diagnosticText = IOHIDBridge.shared().diagnosticText
+            isHidReady = IOHIDBridge.shared().ready
         }
     }
-    @Published var activeBackendName: String = IOHIDBridge.shared().activeBackendName
-    @Published var diagnosticText: String = IOHIDBridge.shared().diagnosticText
+    @Published var activeBackendName: String = "Tắt (iOS 17.4+ dùng PC CoreDevice)"
+    @Published var diagnosticText: String = "Không khởi tạo IOKit khi chưa bật"
     @Published var keepAliveEnabled = true {
         didSet {
+            guard running else { return }
             if keepAliveEnabled {
                 startBackgroundKeepAlive()
             } else {
@@ -28,7 +33,7 @@ final class HIDServer: ObservableObject {
             }
         }
     }
-    @Published var statusText = "Đang khởi động máy chủ USB HID..."
+    @Published var statusText = "Chế độ Video USB (iOS 17.4+ tự dùng HID từ PC)"
 
     private let acceptQueue = DispatchQueue(label: "com.mobilador.trollhid.accept", qos: .userInitiated)
     private let clientQueue = DispatchQueue(label: "com.mobilador.trollhid.client", qos: .userInteractive)
@@ -45,10 +50,11 @@ final class HIDServer: ObservableObject {
     func start() {
         guard !running else { return }
         running = true
+        let bridge = IOHIDBridge.shared()
         DispatchQueue.main.async {
-            UIApplication.shared.isIdleTimerDisabled = true
-            self.activeBackendName = IOHIDBridge.shared().activeBackendName
-            self.diagnosticText = IOHIDBridge.shared().diagnosticText
+            self.isHidReady = bridge.ready
+            self.activeBackendName = bridge.activeBackendName
+            self.diagnosticText = bridge.diagnosticText
         }
         installAudioObservers()
         if keepAliveEnabled {
@@ -86,6 +92,7 @@ final class HIDServer: ObservableObject {
     }
 
     func sendTestTap(normX: Double = 0.5, normY: Double = 0.5) {
+        guard running else { return }
         clientQueue.async {
             let hx = UInt16(max(0.0, min(65535.0, normX * 65535.0)))
             let hy = UInt16(max(0.0, min(65535.0, normY * 65535.0)))
