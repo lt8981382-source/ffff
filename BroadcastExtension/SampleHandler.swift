@@ -38,7 +38,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var listenFd: Int32 = -1
     private var clientFd: Int32 = -1
     private var isStopped = false
-    private var isEncoding = false
+    private var inFlightEncodes = 0
+    private var maxInFlightEncodes = 2
     private var forceNextKeyframe = true
     private var forceReconfigureEncoder = false
     private var lastSubmitPtsSec: Double = -1.0
@@ -53,9 +54,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var encHeight: Int32 = 0
     private var settings = StreamSettings.default
     private var pendingSendCount = 0
-    private let maxPendingSends = 2
+    private let maxPendingSends = 4
     private var pendingAudioCount = 0
-    private let maxPendingAudio = 3
+    private let maxPendingAudio = 2
     private var isLowRamDevice: Bool = false
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
@@ -83,9 +84,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
         os_unfair_lock_lock(&stateLock)
         isLowRamDevice = lowRam
+        maxInFlightEncodes = lowRam ? 1 : 2
         settings = loaded
         isStopped = false
-        isEncoding = false
+        inFlightEncodes = 0
         forceNextKeyframe = true
         forceReconfigureEncoder = false
         lastSubmitPtsSec = -1.0
@@ -142,7 +144,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
             // Fast drop BEFORE retaining CVPixelBuffer so IOSurface pool never backs up (prevents 50MB Jetsam kills)
             os_unfair_lock_lock(&stateLock)
             let curSettings = settings
-            var drop = isStopped || clientFd < 0 || isEncoding || pendingSendCount >= maxPendingSends
+            var drop = isStopped || clientFd < 0 || inFlightEncodes >= maxInFlightEncodes || pendingSendCount >= maxPendingSends
             if !drop && curSettings.targetFps < 60 && ptsSec.isFinite {
                 let minStep = (1.0 / Double(max(1, curSettings.targetFps))) - 0.002
                 if lastSubmitPtsSec >= 0.0 && ptsSec >= lastSubmitPtsSec && (ptsSec - lastSubmitPtsSec) < minStep {
@@ -150,14 +152,14 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 }
             }
             if !drop {
-                isEncoding = true
+                inFlightEncodes += 1
                 if ptsSec.isFinite { lastSubmitPtsSec = ptsSec }
             }
             os_unfair_lock_unlock(&stateLock)
             if drop { return }
 
             guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
-                clearEncodingFlag()
+                decrementInFlightEncode()
                 return
             }
 
@@ -179,7 +181,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
             encQueue.async { [weak self] in
                 guard let self else { return }
-                defer { self.clearEncodingFlag() }
+                defer { self.decrementInFlightEncode() }
 
                 os_unfair_lock_lock(&self.stateLock)
                 if self.isStopped {
@@ -229,9 +231,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
     }
 
-    private func clearEncodingFlag() {
+    private func decrementInFlightEncode() {
         os_unfair_lock_lock(&stateLock)
-        isEncoding = false
+        inFlightEncodes = max(0, inFlightEncodes - 1)
         os_unfair_lock_unlock(&stateLock)
     }
 
@@ -306,9 +308,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
             var one: Int32 = 1
             setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
             setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-            var sndBuf: Int32 = 128 * 1024
+            var sndBuf: Int32 = 512 * 1024
             setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
-            var sndTimeout = timeval(tv_sec: 0, tv_usec: 150_000)
+            var sndTimeout = timeval(tv_sec: 0, tv_usec: 250_000)
             setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout, socklen_t(MemoryLayout<timeval>.size))
 
             os_unfair_lock_lock(&stateLock)
@@ -373,7 +375,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 }
                 if !ok { break }
                 let pong = buildHeader(payloadSize: 0, ptsUs: UInt64(littleEndian: pcTs), width: 0, height: 0, pktType: kMobvPktPong, flags: 0, orientation: 1)
-                enqueuePacket(pong)
+                enqueueControlPacket(pong)
             } else if cmd == kMobvCmdSetConfig {
                 // Reverse-channel override: [0x03, edgeMode (0=native,1=1280,2=1920), bitrateMbps, fps]
                 var cfgBytes: [UInt8] = [0, 0, 0]
@@ -449,9 +451,35 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
     }
 
-    private func enqueuePacket(_ packet: Data) {
+    private func enqueueControlPacket(_ packet: Data) {
         os_unfair_lock_lock(&stateLock)
-        if isStopped || clientFd < 0 || pendingSendCount >= maxPendingSends {
+        let active = !isStopped && clientFd >= 0
+        os_unfair_lock_unlock(&stateLock)
+        guard active else { return }
+
+        sendQueue.async { [weak self] in
+            guard let self else { return }
+            os_unfair_lock_lock(&self.stateLock)
+            let fd = self.clientFd
+            os_unfair_lock_unlock(&self.stateLock)
+            guard fd >= 0 else { return }
+            if !self.sendAll(fd: fd, data: packet) {
+                self.signalDropClient(fd: fd)
+            }
+        }
+    }
+
+    private func enqueueVideoPacket(_ packet: Data, isKeyframe: Bool) {
+        os_unfair_lock_lock(&stateLock)
+        if isStopped || clientFd < 0 {
+            os_unfair_lock_unlock(&stateLock)
+            return
+        }
+        // Keyframes get +2 headroom so recovery IDRs are not dropped right after a P-frame drop.
+        let limit = isKeyframe ? (maxPendingSends + 2) : maxPendingSends
+        if pendingSendCount >= limit {
+            // Post-encode drop breaks H.264 DPB reference chain on PC — immediately force IDR on next frame!
+            forceNextKeyframe = true
             os_unfair_lock_unlock(&stateLock)
             return
         }
@@ -481,7 +509,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     private func enqueueAudioPacket(_ packet: Data) {
         os_unfair_lock_lock(&stateLock)
-        if isStopped || clientFd < 0 || pendingAudioCount >= maxPendingAudio {
+        // Yield audio bursts whenever video already has 2+ packets queued so uncompressed PCM never stalls video FPS!
+        if isStopped || clientFd < 0 || pendingAudioCount >= maxPendingAudio || pendingSendCount >= 2 {
             os_unfair_lock_unlock(&stateLock)
             return
         }
@@ -626,8 +655,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Main_AutoLevel)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: cfg.targetFps as CFNumber)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (cfg.targetFps * 2) as CFNumber)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 2.0 as CFNumber)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: cfg.targetFps as CFNumber)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 1.0 as CFNumber)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: bitrate as CFNumber)
 
         // Safe 1.5x peak headroom keeps IDR frames well inside the 50MB ReplayKit Broadcast Extension memory limit!
@@ -746,7 +775,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
             orientation: ctx.orientation
         )
         packet.replaceSubrange(0..<24, with: hdr)
-        enqueuePacket(packet)
+        enqueueVideoPacket(packet, isKeyframe: isKeyframe)
     }
 }
 
